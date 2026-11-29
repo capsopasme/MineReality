@@ -17,8 +17,10 @@ import java.net.NetworkInterface
  *
  * - 用 registerBestMatchingNetworkCallback：只拿到"那一个"默认网络，而不是所有满足条件的网络；
  *   请求默认带 NOT_VPN，不会把自己的 TUN 当成默认网络。
- * - HyperOS 双通道加速等会频繁触发 onCapabilitiesChanged：只有网络/网卡/地址真的变化才通知内核，
- *   避免无谓地重置连接（重置连接本身会唤醒基带）。
+ * - 不处理 onCapabilitiesChanged：它主要由信号强度、验证状态等变化触发（移动网络下很频繁），
+ *   与出站接口无关。换网络走 onAvailable，换地址走 onLinkPropertiesChanged。
+ * - 只有网络/网卡/地址真的变化才通知内核，避免无谓地重置连接（重置连接本身会唤醒基带）。
+ * - 新网络刚出现时网卡可能还没就绪：在监听线程上延迟重试，不睡眠、不阻塞任何线程。
  */
 class NetworkMonitor(context: Context) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -38,6 +40,19 @@ class NetworkMonitor(context: Context) {
     @Volatile private var lastAddresses: Set<String> = emptySet()
     private var registered = false
 
+    // 只在监听线程访问
+    private var retries = 0
+    private val retry = object : Runnable {
+        override fun run() {
+            if (attempt(force = false)) return
+            if (++retries < MAX_RETRIES) {
+                handler.postDelayed(this, RETRY_DELAY_MS)
+            } else {
+                Log.w(TAG, "default network has no usable interface yet")
+            }
+        }
+    }
+
     private val request = NetworkRequest.Builder()
         .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
@@ -46,22 +61,18 @@ class NetworkMonitor(context: Context) {
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             defaultNetwork = network
-            notifyListener(force = false)
-        }
-
-        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (network == defaultNetwork) notifyListener(force = false)
+            onNetworkEvent()
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             // 同一网络上地址变化（例如移动数据重新分配 IP）：旧连接已失效，需要内核重置。
-            if (network == defaultNetwork) notifyListener(force = false)
+            if (network == defaultNetwork) onNetworkEvent()
         }
 
         override fun onLost(network: Network) {
             if (network == defaultNetwork) {
                 defaultNetwork = null
-                notifyListener(force = false)
+                onNetworkEvent()
             }
         }
     }
@@ -79,10 +90,8 @@ class NetworkMonitor(context: Context) {
         runCatching { connectivity.unregisterNetworkCallback(callback) }
         registered = false
         listener = null
-        lastName = null
-        lastIndex = -2
-        lastNetwork = null
-        lastAddresses = emptySet()
+        handler.removeCallbacks(retry)
+        resetDedup()
     }
 
     fun quit() {
@@ -90,18 +99,40 @@ class NetworkMonitor(context: Context) {
         thread.quitSafely()
     }
 
-    /** 内核启动监听时同步回调一次当前默认网络（与上游行为一致）。 */
+    /**
+     * 内核启动监听时同步回调一次当前默认网络（与上游行为一致）。在内核线程调用：
+     * 只尝试一次，没就绪就交给监听线程重试，绝不在这里等待。
+     */
     fun setListener(newListener: InterfaceUpdateListener?) {
         listener = newListener
+        resetDedup()
+        if (newListener != null && !attempt(force = true)) {
+            handler.post { scheduleRetry() }
+        }
+    }
+
+    /** 监听线程。 */
+    private fun onNetworkEvent() {
+        if (!attempt(force = false)) scheduleRetry() else handler.removeCallbacks(retry)
+    }
+
+    /** 监听线程。 */
+    private fun scheduleRetry() {
+        handler.removeCallbacks(retry)
+        retries = 0
+        handler.postDelayed(retry, RETRY_DELAY_MS)
+    }
+
+    private fun resetDedup() {
         lastName = null
         lastIndex = -2
         lastNetwork = null
         lastAddresses = emptySet()
-        if (newListener != null) notifyListener(force = true)
     }
 
-    private fun notifyListener(force: Boolean) {
-        val l = listener ?: return
+    /** @return false 表示默认网络的网卡还没就绪，需要稍后重试。 */
+    private fun attempt(force: Boolean): Boolean {
+        val l = listener ?: return true
         val network = defaultNetwork
         if (network == null) {
             if (force || lastIndex != -1) {
@@ -111,37 +142,32 @@ class NetworkMonitor(context: Context) {
                 lastAddresses = emptySet()
                 l.updateDefaultInterface("", -1, false, false)
             }
-            return
+            return true
         }
-        // 新网络刚出现时 LinkProperties / 网卡索引可能还没就绪，短暂重试。
-        repeat(10) {
-            val link = connectivity.getLinkProperties(network)
-            val name = link?.interfaceName
-            val index = name?.let { runCatching { NetworkInterface.getByName(it)?.index }.getOrNull() }
-            if (link != null && name != null && index != null) {
-                // 只比较 IPv4：移动网络的 IPv6 临时地址会定期轮换，但不影响已有连接，不应触发重置。
-                val addresses = link.linkAddresses.map { it.address }
-                    .let { all -> all.filterIsInstance<java.net.Inet4Address>().ifEmpty { all } }
-                    .mapTo(HashSet()) { it.hostAddress.orEmpty() }
-                // 只有"真的换了网络"才通知：网络对象、网卡或地址变化。
-                // 换 Wi-Fi 热点时网卡名不变但网络对象变了，也必须通知。
-                val changed = network != lastNetwork || name != lastName || index != lastIndex || addresses != lastAddresses
-                if (force || changed) {
-                    lastName = name
-                    lastIndex = index
-                    lastNetwork = network
-                    lastAddresses = addresses
-                    Log.i(TAG, "default interface: $name ($index)")
-                    l.updateDefaultInterface(name, index, false, false)
-                }
-                return
-            }
-            Thread.sleep(100)
+        val link = connectivity.getLinkProperties(network) ?: return false
+        val name = link.interfaceName ?: return false
+        val index = runCatching { NetworkInterface.getByName(name)?.index }.getOrNull() ?: return false
+        // 只比较 IPv4：移动网络的 IPv6 临时地址会定期轮换，但不影响已有连接，不应触发重置。
+        val addresses = link.linkAddresses.map { it.address }
+            .let { all -> all.filterIsInstance<java.net.Inet4Address>().ifEmpty { all } }
+            .mapTo(HashSet()) { it.hostAddress.orEmpty() }
+        // 只有"真的换了网络"才通知：网络对象、网卡或地址变化。
+        // 换 Wi-Fi 热点时网卡名不变但网络对象变了，也必须通知。
+        val changed = network != lastNetwork || name != lastName || index != lastIndex || addresses != lastAddresses
+        if (force || changed) {
+            lastName = name
+            lastIndex = index
+            lastNetwork = network
+            lastAddresses = addresses
+            Log.i(TAG, "default interface: $name ($index)")
+            l.updateDefaultInterface(name, index, false, false)
         }
-        Log.w(TAG, "default network has no usable interface yet")
+        return true
     }
 
     companion object {
         private const val TAG = "NetworkMonitor"
+        private const val MAX_RETRIES = 10
+        private const val RETRY_DELAY_MS = 100L
     }
 }

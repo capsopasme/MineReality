@@ -61,7 +61,7 @@
                 android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
                 android:value="true" />
         </service>
-        <!-- 磁贴与 VPN 同进程，直接读取状态；Active 模式不随控制中心下拉而唤起 -->
+        <!-- 磁贴与 VPN 同进程，直接读取状态。普通模式：控制中心打开时绑定并读取真实状态 -->
         <service
             android:name=".vpn.MineTileService"
             android:exported="true"
@@ -72,9 +72,6 @@
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
-            <meta-data
-                android:name="android.service.quicksettings.ACTIVE_TILE"
-                android:value="true" />
             <meta-data
                 android:name="android.service.quicksettings.TOGGLEABLE_TILE"
                 android:value="true" />

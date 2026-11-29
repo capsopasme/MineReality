@@ -43,6 +43,10 @@ class MineVpnService : VpnService() {
     @Volatile private var state = VpnState.STOPPED
     @Volatile private var lastError: String? = null
 
+    /** 已收到、但控制线程还没处理的"开"命令数。 */
+    private val pendingStarts = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var lastStartId = 0
+
     private lateinit var notification: ServiceNotification
     private lateinit var monitor: NetworkMonitor
     private lateinit var platform: BoxPlatform
@@ -60,34 +64,38 @@ class MineVpnService : VpnService() {
         platform = BoxPlatform(this, monitor, LocalResolver(monitor))
     }
 
+    /**
+     * 开 / 关命令都只在控制线程上按顺序执行，这里只做系统要求必须同步完成的事（startForeground）。
+     *
+     * 停止时用 [stopSelfResult] 而不是 stopSelf()：如果"关"还在排队时又来了"开"，
+     * 服务不能被这次停止结束掉。[pendingStarts] 先于 [lastStartId] 更新，
+     * 停止时反过来先读 [lastStartId]，两者配合保证不会误停（见 [exitForeground]）。
+     */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == VpnState.ACTION_STOP) {
+            lastStartId = startId
             post { stopInternal(null) }
             return START_NOT_STICKY
         }
         // ACTION_START、系统"始终开启的 VPN"（action = android.net.VpnService）或进程重建（intent = null）
-        if (state != VpnState.STOPPED) {
-            // 已在运行时再次 startForegroundService：仍需调用 startForeground，否则系统会判定超时崩溃。
-            val n = if (state == VpnState.STARTED) {
-                notification.build("已连接", nodeName, withStopAction = true)
-            } else {
-                notification.build("正在连接…", null, withStopAction = false)
-            }
-            startForeground(ServiceNotification.ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
-            return START_NOT_STICKY
-        }
         if (prepare(this) != null) {
-            // 没有授权时不能以 systemExempted 类型进入前台。调用方（界面/磁贴）应先完成授权。
-            setState(VpnState.STOPPED, "没有 VPN 授权，请在应用内重新连接")
-            stopSelf()
+            // 没有授权时不能以 systemExempted 类型进入前台。调用方（界面/磁贴/遥控）应先完成授权。
+            lastStartId = startId
+            if (state == VpnState.STOPPED) {
+                setState(VpnState.STOPPED, "没有 VPN 授权，请在应用内重新连接")
+                stopSelfResult(startId)
+            }
             return START_NOT_STICKY
         }
-        startForeground(
-            ServiceNotification.ID,
-            notification.build("正在连接…", null, withStopAction = false),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED,
-        )
-        setState(VpnState.STARTING, null)
+        pendingStarts.incrementAndGet()
+        lastStartId = startId
+        // 每次 startForegroundService 都必须调用 startForeground，否则系统会判定超时并崩溃。
+        val n = if (state == VpnState.STARTED) {
+            notification.build("已连接", nodeName, withStopAction = true)
+        } else {
+            notification.build("正在连接…", null, withStopAction = false)
+        }
+        startForeground(ServiceNotification.ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
         post { startInternal() }
         return START_NOT_STICKY
     }
@@ -103,12 +111,17 @@ class MineVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        // 正常停止时这里状态已是 STOPPED；被系统直接销毁时也要清理并把状态改回来，
+        // 否则磁贴和界面会一直显示"已连接"。
         post {
-            if (state != VpnState.STOPPED) teardown()
+            if (state != VpnState.STOPPED) {
+                teardown()
+                setState(VpnState.STOPPED, "VPN 服务已被系统结束")
+            }
             monitor.quit()
+            callbacks.kill()
         }
         control.shutdown()
-        callbacks.kill()
         super.onDestroy()
     }
 
@@ -123,7 +136,21 @@ class MineVpnService : VpnService() {
     }
 
     private fun startInternal() {
+        pendingStarts.decrementAndGet()
+        if (state != VpnState.STOPPED) {
+            // 已在运行：重复的"开"。重新报告一次当前状态，让刚点击的磁贴立刻回到真实状态。
+            setState(state, lastError)
+            return
+        }
+        setState(VpnState.STARTING, null)
         try {
+            // 若之前排队的"关"已经撤下了前台通知，这里重新进入前台。
+            // 放在 try 里：期间 VPN 授权被撤销时会抛异常，按启动失败处理，不能让进程崩溃。
+            startForeground(
+                ServiceNotification.ID,
+                notification.build("正在连接…", null, withStopAction = false),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED,
+            )
             val profile = Store.load(this)
             val node = profile.selected ?: throw IllegalStateException("还没有节点，请先导入")
             ensureLibbox()
@@ -160,21 +187,34 @@ class MineVpnService : VpnService() {
 
     private fun stopInternal(reason: String?) {
         if (state == VpnState.STOPPED) {
-            stopSelf()
+            // 重复的"关"：重新报告一次，让刚点击的磁贴立刻回到真实状态。
+            setState(VpnState.STOPPED, lastError)
+            exitForeground()
             return
         }
         setState(VpnState.STOPPING, null)
         teardown()
         setState(VpnState.STOPPED, reason)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        exitForeground()
     }
 
     private fun fail(message: String) {
         teardown()
         setState(VpnState.STOPPED, message)
+        exitForeground()
+    }
+
+    /**
+     * 撤下前台通知并结束服务——除非还有"开"在排队。
+     * 先读 [lastStartId] 再看 [pendingStarts]（与 onStartCommand 的写入顺序相反）：
+     * 读到旧 id 时，若之后又来了"开"，系统记录的最新 id 已变，stopSelfResult 不会停；
+     * 读到新 id 时，对应的 pendingStarts 一定已经加过，这里不会停。
+     */
+    private fun exitForeground() {
+        val id = lastStartId
+        if (pendingStarts.get() > 0) return
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        stopSelfResult(id)
     }
 
     private fun teardown() {
@@ -189,10 +229,13 @@ class MineVpnService : VpnService() {
         monitor.stop()
     }
 
-    /** 每次连接重新开始一个日志文件，避免无限增长。 */
+    /**
+     * 每次连接重新开始一个日志文件；重载（切节点、改名单）时超过 [LOG_MAX_BYTES] 也重新开始，
+     * 打开详细日志后长时间不断开也不会无限增长。
+     */
     private fun buildConfig(node: com.capsopasme.minereality.data.Node, settings: Settings, fresh: Boolean): String {
         val log = BoxFiles.logFile(this)
-        if (fresh) log.delete()
+        if (fresh || log.length() > LOG_MAX_BYTES) log.delete()
         return ConfigBuilder.build(node, settings, log.path)
     }
 
@@ -368,8 +411,7 @@ class MineVpnService : VpnService() {
         synchronized(callbacks) {
             state = newState
             lastError = error
-            VpnStatus.state = newState
-            VpnStatus.nodeName = nodeName
+            VpnStatus.update(newState, nodeName)
             val n = callbacks.beginBroadcast()
             try {
                 for (i in 0 until n) {
@@ -414,6 +456,7 @@ class MineVpnService : VpnService() {
 
     companion object {
         private const val TAG = "MineVpnService"
+        private const val LOG_MAX_BYTES = 4L * 1024 * 1024
 
         /** Libbox.setup 每个进程只能调用一次。 */
         @Volatile private var libboxReady = false

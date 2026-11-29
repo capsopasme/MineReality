@@ -5,71 +5,92 @@ import android.os.CancellationSignal
 import android.system.ErrnoException
 import io.nekohasekai.libbox.ExchangeContext
 import io.nekohasekai.libbox.LocalDNSTransport
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * sing-box 的 "local" DNS 服务器：通过系统 DnsResolver 在底层网络上查询。
  * 只用于解析节点自身的域名（应用的查询都经代理发往远端）。
+ *
+ * 每次查询最多等 [TIMEOUT_S] 秒：系统解析器正常总会回调，但若某次没有回调，
+ * 内核的这个线程不能被永久卡住。超时或取消后迟到的回调一律丢弃，不再碰 [ExchangeContext]。
  */
 class LocalResolver(private val monitor: NetworkMonitor) : LocalDNSTransport {
     private val executor = Executor { it.run() }
 
     override fun raw(): Boolean = true
 
+    /** 一次查询：保证 ctx 最多被回答一次，结束后迟到的回调直接丢弃。 */
+    private class Query(private val ctx: ExchangeContext) {
+        val signal = CancellationSignal()
+        private val done = CountDownLatch(1)
+        private val finished = AtomicBoolean(false)
+        private val failure = AtomicReference<Throwable?>(null)
+
+        init {
+            ctx.onCancel { if (finished.compareAndSet(false, true)) { signal.cancel(); done.countDown() } }
+        }
+
+        fun answer(block: (ExchangeContext) -> Unit) {
+            if (finished.compareAndSet(false, true)) {
+                block(ctx)
+                done.countDown()
+            }
+        }
+
+        fun error(error: DnsResolver.DnsException) {
+            val cause = error.cause
+            if (cause is ErrnoException) answer { it.errnoCode(cause.errno) } else fail(error)
+        }
+
+        private fun fail(t: Throwable) {
+            if (finished.compareAndSet(false, true)) {
+                failure.set(t)
+                done.countDown()
+            }
+        }
+
+        fun await() {
+            if (!done.await(TIMEOUT_S, TimeUnit.SECONDS)) {
+                fail(IOException("local DNS timeout"))
+                signal.cancel()
+            }
+            failure.get()?.let { throw it }
+        }
+    }
+
     override fun exchange(ctx: ExchangeContext, message: ByteArray) {
         val network = monitor.defaultNetwork ?: error("no default network")
-        val done = CountDownLatch(1)
-        var failure: Throwable? = null
-        val signal = CancellationSignal()
-        ctx.onCancel {
-            signal.cancel()
-            done.countDown()
-        }
+        val q = Query(ctx)
         DnsResolver.getInstance().rawQuery(
-            network, message, DnsResolver.FLAG_NO_RETRY, executor, signal,
+            network, message, DnsResolver.FLAG_NO_RETRY, executor, q.signal,
             object : DnsResolver.Callback<ByteArray> {
                 override fun onAnswer(answer: ByteArray, rcode: Int) {
-                    if (rcode == 0) ctx.rawSuccess(answer) else ctx.errorCode(rcode)
-                    done.countDown()
+                    q.answer { if (rcode == 0) it.rawSuccess(answer) else it.errorCode(rcode) }
                 }
 
-                override fun onError(error: DnsResolver.DnsException) {
-                    val cause = error.cause
-                    if (cause is ErrnoException) ctx.errnoCode(cause.errno) else failure = error
-                    done.countDown()
-                }
+                override fun onError(error: DnsResolver.DnsException) = q.error(error)
             },
         )
-        done.await()
-        failure?.let { throw it }
+        q.await()
     }
 
     override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
         val net = monitor.defaultNetwork ?: error("no default network")
-        val done = CountDownLatch(1)
-        var failure: Throwable? = null
-        val signal = CancellationSignal()
-        ctx.onCancel {
-            signal.cancel()
-            done.countDown()
-        }
+        val q = Query(ctx)
         val callback = object : DnsResolver.Callback<List<InetAddress>> {
             override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
-                if (rcode == 0) {
-                    ctx.success(answer.mapNotNull { it.hostAddress }.joinToString("\n"))
-                } else {
-                    ctx.errorCode(rcode)
+                q.answer {
+                    if (rcode == 0) it.success(answer.mapNotNull { a -> a.hostAddress }.joinToString("\n")) else it.errorCode(rcode)
                 }
-                done.countDown()
             }
 
-            override fun onError(error: DnsResolver.DnsException) {
-                val cause = error.cause
-                if (cause is ErrnoException) ctx.errnoCode(cause.errno) else failure = error
-                done.countDown()
-            }
+            override fun onError(error: DnsResolver.DnsException) = q.error(error)
         }
         val type = when {
             network.endsWith("4") -> DnsResolver.TYPE_A
@@ -77,11 +98,14 @@ class LocalResolver(private val monitor: NetworkMonitor) : LocalDNSTransport {
             else -> null
         }
         if (type != null) {
-            DnsResolver.getInstance().query(net, domain, type, DnsResolver.FLAG_NO_RETRY, executor, signal, callback)
+            DnsResolver.getInstance().query(net, domain, type, DnsResolver.FLAG_NO_RETRY, executor, q.signal, callback)
         } else {
-            DnsResolver.getInstance().query(net, domain, DnsResolver.FLAG_NO_RETRY, executor, signal, callback)
+            DnsResolver.getInstance().query(net, domain, DnsResolver.FLAG_NO_RETRY, executor, q.signal, callback)
         }
-        done.await()
-        failure?.let { throw it }
+        q.await()
+    }
+
+    companion object {
+        private const val TIMEOUT_S = 10L
     }
 }
