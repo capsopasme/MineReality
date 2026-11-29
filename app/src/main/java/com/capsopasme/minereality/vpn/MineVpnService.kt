@@ -107,8 +107,10 @@ class MineVpnService : VpnService() {
             if (state == VpnState.STOPPED) {
                 setState(VpnState.STOPPED, "系统拒绝在后台启动 VPN，请手动重新连接")
                 stopSelfResult(startId)
+                return START_NOT_STICKY
             }
-            return START_NOT_STICKY
+            // 已在运行：返回值决定被杀后是否重建，保持 STICKY
+            return START_STICKY
         }
         post { startInternal() }
         // 连接期间进程被系统杀掉时自动重建并重连（intent = null）。手动断开会 stopSelf，不会被重建。
