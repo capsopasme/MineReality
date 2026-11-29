@@ -1,0 +1,106 @@
+# MineReality 设计规划
+
+目标：在小米 13（HyperOS 3 / Android 16，KernelSU Next）上，做一个**极低功耗 + 极致稳定**的 VLESS-Reality 客户端。
+
+原则：能交给系统内核做的不在用户态做；不需要的功能不编译进去；没有任何周期性后台活动。
+
+---
+
+## 1. 内核
+
+- 锁定 **sing-box 1.14.6**（`libbox.properties`），CI 从源码 tag 编译 libbox AAR，只升 1.14.x 补丁版本。
+- 编译标签只保留 `with_utls`（Reality 必需）、`with_gvisor`（TUN mixed 栈的 UDP）以及上游要求的链接标签；QUIC、WireGuard、Clash API、naive、Tailscale 等全部不编译。
+- 只出 `arm64-v8a`，`-androidapi 33`。
+- 配置只使用 1.14 新写法，避开 1.16 将删除的字段：不用 DNS 规则旧地址过滤字段、`strategy` 动作选项、`independent_cache`、`store_rdrc`、`download_detour`。
+- 待 1.15 正式版后单独评估：新 TUN TCP/IP 栈（官方称能效与内存更优）、Android root auto_redirect。
+- 许可证 GPL-3.0-or-later；遵守 sing-box 条款，不使用其名称或暗示关联。
+
+## 2. 架构
+
+- **VpnService + libbox**，不用 root 透明代理。系统"始终开启的 VPN"、状态栏 VPN 图标、热点、双开等都依赖标准 VpnService 路径。
+- 进程拆分：
+  - `:vpn` 进程：VpnService、libbox、TileService。不加载 UI 代码。
+  - 主进程：Compose 界面。界面不可见时可被系统回收，不影响 VPN。
+  - 进程间通信：libbox CommandServer/CommandClient（unix socket），界面不可见时断开，零轮询。
+
+## 3. 已定决策
+
+| # | 问题 | 决定 |
+|---|---|---|
+| 1 | 白名单内是否分流 | **全部走代理**。白名单本身即分流；不加载规则集。私有/局域网地址在内核层排除 |
+| 2 | 传输与 IPv6 | **只支持 TCP + `xtls-rprx-vision`**；其他 `type` 导入时明确报错。IPv6 进 TUN 后立即拒绝、DNS 仅返回 IPv4；设置项"服务端支持 IPv6"默认关 |
+| 3 | 节点 | **多节点手动切换**，所有节点放在一个 selector 中，切换不重建 TUN、只中断旧连接；无 urltest/自动选择，延迟测试仅手动 |
+| 4 | 磁贴与外部控制 | v1 只有自带磁贴；M6 再加 signature 级权限保护的开关接口（需与 Assistant 同签名，否则 Assistant 走 root `am`） |
+| 5 | root 增强 | 可选。检测到 root 时在设置里显示"一键优化"：免 VPN 授权弹窗、deviceidle 白名单、待机分组 active。一次性命令，不常驻 root 进程 |
+
+## 4. 功能
+
+### 4.1 VLESS-Reality
+- 组合：TCP + `flow: xtls-rprx-vision` + uTLS（默认 chrome）+ Reality（`pbk` / `sid` / `sni` / `spx`），UDP 用 `xudp`。
+- vision 与 mux 互斥 → 不提供 mux。
+- sing-box 不支持 Xray 的 XHTTP 传输。
+- 导入：`vless://` 链接（逐字段报错）、手动表单；扫码为可选。
+- 订阅：v1 不做；以后若做也只手动刷新。
+
+### 4.2 分应用白名单
+- 只用 `VpnService.Builder.addAllowedApplication()`，白名单外流量不进 TUN。
+- sing-box 配置中不写 `package_name` 规则，`find_process` 关闭。
+- 坑与对策：
+  - 已卸载包名 → 逐个 try/catch 并自动清理。
+  - 共享 UID（特别是 `android.uid.system`）→ 列表中标注并禁止选择。
+  - HyperOS 双开（user 999）不受主用户 VPN 影响 → 界面说明。
+  - 系统下载管理器 `com.android.providers.downloads`、FCM 的 `com.google.android.gms` → 提示可按需加入。
+  - 修改白名单需重建 TUN → 合并连续修改（防抖），只重建 TUN，内核尽量不重启。
+  - `QUERY_ALL_PACKAGES`；图标懒加载；搜索、隐藏系统应用、已选置顶。
+
+### 4.3 磁贴
+- TileService Active 模式（`META_DATA_ACTIVE_TILE`），状态变化时 `requestListeningState`。
+- 未授权时 `startActivityAndCollapse(PendingIntent)` 打开透明 Activity 调用 `VpnService.prepare()`。
+- 状态：开 / 关 / 不可用（无节点）；"连接中"带超时。
+- 锁屏点击是否 `unlockAndRun` 为可选项。
+- 单色矢量图标；长按通过 `ACTION_QS_TILE_PREFERENCES` 打开 App。
+
+### 4.4 其他必要功能
+- 支持系统"始终开启的 VPN"（处理 null intent 启动），不用 BOOT_COMPLETED。
+- `onRevoke`：被其他 VPN（如 NekoBox）抢占时干净退出、同步磁贴，不自动抢回。
+- 默认屏蔽 QUIC（UDP 443），应用回落 TCP。
+- `route_exclude_address` 排除私有/局域网地址（libbox 转为 `excludeRoute`）。
+- DNS：真实 IP 模式（不用 FakeIP，避免频繁开关后应用缓存假地址）；DNS 经代理以 TCP/DoT 查询远端；启用 1.14 乐观缓存 `optimistic` + `store_dns`。
+- 与 bindhosts 共存：解析先查 hosts，白名单应用仍生效（需实测确认）。
+- 前台通知：IMPORTANCE_MIN 渠道、内容静态，不显示实时网速；网速只在界面可见时统计。
+- 日志：默认 warn，内存环形缓冲，一键导出。
+
+## 5. HyperOS 适配要点
+
+| 问题 | 对策 |
+|---|---|
+| 省电策略 / 神隐模式 / 后台清理 | 首次引导设置"无限制"、自启动、最近任务加锁；root 时一键处理 |
+| Android 14+ 前台服务类型 | `foregroundServiceType="systemExempted"` |
+| Doze 挂起网络 | deviceidle 白名单；不做任何应用层心跳 |
+| Wi-Fi ↔ 5G 切换后连接僵死 | 实现 libbox 默认网络监听（`registerDefaultNetworkCallback`）；`setUnderlyingNetworks`；切换后重置连接；所有出站 socket `protect()` |
+| 双通道网络加速 / Wi-Fi 助理导致网络抖动 | 网络变化去抖（300–500 ms）；只跟随系统默认网络；引导建议关闭双通道 |
+| 私人 DNS 严格模式 | 可用但丢失域名信息，设置页提示关闭 |
+| VPN 被判"无网络" | 正确设置底层网络；内核启动成功后再 `establish()` |
+| 状态栏 VPN 图标 | 标准 VpnService，sbicons_hyperos 自动识别 |
+| 与 NekoBox 互斥 | 迁移期不要同时设为"始终开启" |
+
+## 6. 功耗预算
+
+- 待机时 App 自身产生的唤醒、wakelock、定时任务均为 0。
+- 默认关闭：urltest、Clash API、NTP、实时统计、订阅定时更新、详细日志。
+- TCP keep-alive 作为可调参数，实测后定默认值（无 mux 时每个连接各自保活）。
+- 通过 libbox setup 设置 Go 内存上限。
+- 协议栈：1.14 默认 mixed；MTU 默认，保留 1500 选项。
+- 测量：`dumpsys batterystats --reset` 后与 NekoBox 对比（8 h 待机 + 1 h 视频），看 UID 的 CPU 时间、wakelock、基带活跃时间；`dumpsys deviceidle force-idle` 测 Doze。
+
+## 7. 里程碑
+
+| 阶段 | 内容 |
+|---|---|
+| **M0** | CI 从 1.14.6 编译精简 libbox AAR（缓存）；APK 签名；arm64 单架构；占位界面验证内核可加载 |
+| M1 | 单节点；`vless://` 导入；VpnService 连通；前台通知 |
+| M2 | 白名单界面；内核分流；TUN 快速重建 |
+| M3 | 磁贴（Active 模式、授权流程、锁屏） |
+| M4 | 网络切换、始终开启 VPN、onRevoke、IPv6/DNS 泄漏测试、屏蔽 QUIC |
+| M5 | 功耗测量与调优（keep-alive、内存上限、协议栈） |
+| M6 | root 增强、多节点 UI 完善、延迟测试、扫码、Assistant 联动接口 |

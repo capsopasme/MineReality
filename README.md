@@ -1,0 +1,36 @@
+# MineReality
+
+极低功耗、极致稳定的 Android VPN 客户端，只做一件事：**VLESS + Reality**。
+
+- 内核：sing-box 1.14.x（精简编译的 libbox，只含 Reality 所需功能）
+- 目标设备：小米 13 / HyperOS 3（Android 16），arm64-v8a，minSdk 33
+- 分应用白名单（系统内核分流，白名单外流量不进 VPN）
+- 状态栏快捷开关磁贴
+
+完整设计与 HyperOS 适配要点见 [docs/PLAN.md](docs/PLAN.md)。
+
+## 构建
+
+CI（GitHub Actions）会自动编译 libbox 并打包 APK，产物在每次运行的 Artifacts 里；推送 `v*` 标签会发布 Release。
+
+发布签名需要在仓库 Settings → Secrets and variables → Actions 中设置：
+
+| Secret | 内容 |
+|---|---|
+| `KEYSTORE_BASE64` | keystore 文件的 base64（`base64 -w0 release.jks`） |
+| `KEYSTORE_PASSWORD` | keystore 密码 |
+| `KEY_ALIAS` | 密钥别名 |
+| `KEY_PASSWORD` | 密钥密码 |
+
+未设置时 APK 使用 debug 签名，可以安装测试，但与正式签名版本不能互相覆盖安装。
+
+本地构建：
+
+```sh
+scripts/build-libbox.sh      # 需要 Go、JDK 17+、Android SDK 与 NDK 28.0.13004108
+./gradlew assembleRelease
+```
+
+## 许可证
+
+GPL-3.0-or-later（与 sing-box 相同）。本项目与 sing-box 官方无关联。
