@@ -4,67 +4,160 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import android.util.Log
 import com.capsopasme.minereality.data.Store
 import com.capsopasme.minereality.ui.MainActivity
 
 /**
- * 控制中心磁贴（Active 模式）。
+ * 控制中心磁贴（普通模式：控制中心打开时系统绑定，关闭后解绑）。
  *
- * - 与 VPN 服务同在 `:vpn` 进程，直接读 [VpnStatus]，不绑定任何服务；
- * - Active 模式下系统不会在每次下拉控制中心时唤起本服务，只在 VPN 状态变化
- *   （服务调用 [requestUpdate]）或用户点击时才运行。
+ * 以前用 Active 模式，有三个问题：
+ * - 控制中心开着时磁贴已处于"监听"状态，`requestListeningState` 不会再触发 onStartListening，
+ *   点击后的状态变化画不上去，要收起再拉下来才对；
+ * - `:vpn` 进程意外退出时没人调用 updateTile，系统一直显示退出前的"已连接"；
+ * - HyperOS 控制中心对 Active 磁贴的支持不稳定。
+ * 普通模式每次打开控制中心都会重新读真实状态；可见期间订阅 [VpnStatus]，变化立刻重画。
+ * 代价只是打开控制中心时绑定一次（VPN 没开时会拉起一个空的 `:vpn` 进程，不加载内核）。
+ *
+ * 点击发明确的"开"或"关"，不发"切换"。点击后先显示"连接中/断开中"，
+ * 服务给出任何新状态或 [PENDING_TIMEOUT_MS] 后就回到服务报告的真实状态，不会卡住。
  */
 class MineTileService : TileService() {
 
-    override fun onTileAdded() = refresh()
+    private val main = Handler(Looper.getMainLooper())
+    private val listener = Runnable { refresh() }
+    private val pendingExpired = Runnable { refresh() }
+    private var hasNode = true
 
-    override fun onStartListening() = refresh()
+    override fun onTileAdded() {
+        super.onTileAdded()
+        refresh()
+    }
+
+    override fun onStartListening() {
+        super.onStartListening()
+        hasNode = Store.load(this).selected != null
+        VpnStatus.addListener(listener)
+        refresh()
+    }
+
+    override fun onStopListening() {
+        VpnStatus.removeListener(listener)
+        main.removeCallbacks(pendingExpired)
+        super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        VpnStatus.removeListener(listener)
+        main.removeCallbacks(pendingExpired)
+        super.onDestroy()
+    }
 
     override fun onClick() {
-        when (VpnStatus.state) {
-            VpnState.STARTED -> {
-                startService(Intent(this, MineVpnService::class.java).setAction(VpnState.ACTION_STOP))
-            }
-            VpnState.STOPPED -> {
-                if (Store.load(this).selected == null || VpnService.prepare(this) != null) {
-                    // 没有节点或没有 VPN 授权：打开应用完成后自动连接。
-                    openApp(connect = true)
-                } else {
-                    VpnStatus.state = VpnState.STARTING
-                    refresh()
-                    try {
-                        startForegroundService(Intent(this, MineVpnService::class.java).setAction(VpnState.ACTION_START))
-                    } catch (e: Exception) {
-                        // 极少数情况下系统拒绝从磁贴直接启动前台服务：退回到打开应用连接。
-                        VpnStatus.state = VpnState.STOPPED
-                        refresh()
-                        openApp(connect = true)
-                    }
-                }
-            }
-            else -> {} // 正在切换中，忽略重复点击
+        super.onClick()
+        when (shownState()) {
+            VpnState.STARTED, VpnState.STARTING -> requestStop()
+            VpnState.STOPPED -> requestStart()
+            else -> {} // 断开中：通常不到 1 秒
         }
+    }
+
+    private fun requestStart() {
+        if (Store.load(this).selected == null || VpnService.prepare(this) != null) {
+            // 没有节点或没有 VPN 授权：打开应用，完成后自动连接。
+            openApp(connect = true)
+            return
+        }
+        setPending(VpnState.STARTING)
+        try {
+            startForegroundService(Intent(this, MineVpnService::class.java).setAction(VpnState.ACTION_START))
+        } catch (e: Exception) {
+            // 极少数情况下系统拒绝从磁贴直接启动前台服务：退回到打开应用连接。
+            Log.w(TAG, "start from tile refused", e)
+            clearPending()
+            openApp(connect = true)
+        }
+    }
+
+    private fun requestStop() {
+        setPending(VpnState.STOPPING)
+        try {
+            startService(Intent(this, MineVpnService::class.java).setAction(VpnState.ACTION_STOP))
+        } catch (e: Exception) {
+            Log.w(TAG, "stop from tile failed", e)
+            clearPending()
+        }
+    }
+
+    // ---------------------------------------------------------------- 显示
+
+    /**
+     * 显示的状态：点击后、服务还没给出新状态之前显示预期的过渡状态；
+     * 否则显示服务报告的状态，"已连接"再用系统里是否真有本应用的 VPN 网络校准一次。
+     */
+    private fun shownState(): Int {
+        val p = pendingState
+        if (p != null && VpnStatus.version == pendingVersion &&
+            SystemClock.elapsedRealtime() - pendingAt < PENDING_TIMEOUT_MS
+        ) {
+            return p
+        }
+        pendingState = null
+        val s = VpnStatus.state
+        if (s == VpnState.STARTED && !ownVpnUp()) return VpnState.STOPPED
+        return s
     }
 
     private fun refresh() {
         val tile = qsTile ?: return
-        val state = VpnStatus.state
-        tile.state = when (state) {
-            VpnState.STARTED -> Tile.STATE_ACTIVE
-            else -> Tile.STATE_INACTIVE
-        }
-        tile.subtitle = when (state) {
+        val state = shownState()
+        tile.state = if (state == VpnState.STARTED || state == VpnState.STARTING) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val sub = when (state) {
             VpnState.STARTED -> VpnStatus.nodeName.ifEmpty { "已连接" }
             VpnState.STARTING -> "连接中…"
             VpnState.STOPPING -> "断开中…"
-            else -> "未连接"
+            else -> if (hasNode) "未连接" else "未导入节点"
         }
+        tile.subtitle = sub
+        tile.stateDescription = sub
         tile.updateTile()
     }
+
+    private fun setPending(state: Int) {
+        pendingState = state
+        pendingVersion = VpnStatus.version
+        pendingAt = SystemClock.elapsedRealtime()
+        main.removeCallbacks(pendingExpired)
+        main.postDelayed(pendingExpired, PENDING_TIMEOUT_MS)
+        refresh()
+    }
+
+    private fun clearPending() {
+        pendingState = null
+        main.removeCallbacks(pendingExpired)
+        refresh()
+    }
+
+    /** 系统里是否存在本应用建立的 VPN 网络（本应用总在 VPN 内，能看到它和它的所有者）。 */
+    private fun ownVpnUp(): Boolean = runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val uid = Process.myUid()
+        @Suppress("DEPRECATION")
+        cm.allNetworks.any { n ->
+            val caps = cm.getNetworkCapabilities(n) ?: return@any false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && caps.ownerUid == uid
+        }
+    }.getOrDefault(true) // 查不到时不推翻服务报告的状态
 
     private fun openApp(connect: Boolean) {
         val intent = Intent(this, MainActivity::class.java)
@@ -81,6 +174,15 @@ class MineTileService : TileService() {
     }
 
     companion object {
+        private const val TAG = "MineTileService"
+        private const val PENDING_TIMEOUT_MS = 15_000L
+
+        // 进程级：磁贴服务被解绑重绑后仍然有效。只在主线程访问。
+        private var pendingState: Int? = null
+        private var pendingVersion = -1L
+        private var pendingAt = 0L
+
+        /** 控制中心没打开时也让系统下次绑定时重画（打开时由监听直接刷新）。 */
         fun requestUpdate(context: Context) {
             runCatching {
                 requestListeningState(context, ComponentName(context, MineTileService::class.java))

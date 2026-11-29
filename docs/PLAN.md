@@ -54,9 +54,9 @@
   - `QUERY_ALL_PACKAGES`；图标懒加载；搜索、隐藏系统应用、已选置顶。
 
 ### 4.3 磁贴
-- TileService Active 模式（`META_DATA_ACTIVE_TILE`），状态变化时 `requestListeningState`。
+- TileService 普通模式（控制中心打开时绑定）；可见期间订阅进程内状态，变化立刻重画（v0.5.1 起，见 §8）。
 - 未授权时 `startActivityAndCollapse(PendingIntent)` 打开透明 Activity 调用 `VpnService.prepare()`。
-- 状态：开 / 关 / 不可用（无节点）；"连接中"带超时。
+- 状态：开 / 关；无节点时显示"未导入节点"，点击打开应用；点击后的"连接中/断开中"在服务给出新状态或 15 秒后回到真实状态。点击发明确的开/关。
 - 锁屏点击是否 `unlockAndRun` 为可选项。
 - 单色矢量图标；长按通过 `ACTION_QS_TILE_PREFERENCES` 打开 App。
 
@@ -89,7 +89,7 @@
 - 待机时 App 自身产生的唤醒、wakelock、定时任务均为 0。
 - 默认关闭：urltest、Clash API、NTP、实时统计、订阅定时更新、详细日志。
 - TCP keep-alive 作为可调参数，实测后定默认值（无 mux 时每个连接各自保活）。
-- 通过 libbox setup 设置 Go 内存上限。
+- 不设 Go 内存上限：libbox 只在开启 OOM killer 时才设置，而 OOM killer 会定时轮询内存，违背"零周期活动"。默认 GC 策略下堆约为存活对象的 2 倍，以 M5 实测 RSS 为准。
 - 协议栈：1.14 默认 mixed；MTU 默认，保留 1500 选项。
 - 测量：`dumpsys batterystats --reset` 后与 NekoBox 对比（8 h 待机 + 1 h 视频），看 UID 的 CPU 时间、wakelock、基带活跃时间；`dumpsys deviceidle force-idle` 测 Doze。
 
@@ -115,6 +115,7 @@
 | M3 | 完成：磁贴真机验证 |
 | M4 | 代码完成，待真机全项验证 |
 | M5 | 进行中：TCP 保活可调 + 测量脚本 |
+| v0.5.1 | 磁贴状态同步、服务生命周期、网络监听与本地 DNS 加固（见下） |
 
 实测后对原规划的修正：
 
@@ -127,6 +128,15 @@
 - **多节点切换先用整体重载**：实测 0.22 s 且不漏流量，暂不引入 selector + gRPC 客户端的复杂度。
 - **不调用 `setMetered(false)`**：默认跟随底层网络，走移动数据时应用能正确识别按流量计费。
 - **网络变化判定**：网络对象 / 网卡 / IPv4 地址任一变化才通知内核（换 Wi-Fi 热点时网卡名不变但网络对象变化；IPv6 临时地址轮换不触发重置）。
+
+v0.5.1 修正：
+
+- **磁贴改为普通模式**：Active 模式下控制中心开着时 `requestListeningState` 不再触发刷新（点了不变）；`:vpn` 进程意外退出时没人更新磁贴（一直显示已连接）；HyperOS 对 Active 磁贴支持也不稳定。普通模式每次打开控制中心都重新读真实状态，可见期间订阅状态变化；"已连接"再用系统中是否存在本应用的 VPN 网络校准。
+- **开/关命令只在控制线程按序执行**，停止用 `stopSelfResult`，"关"排队时再来的"开"不会被吞掉；重复的开/关会重新报告当前状态。服务被系统直接销毁时也清理并回到"未连接"。
+- **网络监听不处理 `onCapabilitiesChanged`**（移动网络下信号强度变化很频繁，与出站接口无关）；网卡未就绪时在监听线程延迟重试，不再在内核线程里睡眠等待。
+- **本地 DNS 每次查询最多等 10 秒**，迟到的回调丢弃。
+- **详细日志**：重载时超过 4 MB 重新开始。
+- 已核对 1.14.6 源码：经代理的 TCP DNS 由内核复用同一条连接，无需改为 DoH。
 
 ## 9. M5 功耗测量方法
 
