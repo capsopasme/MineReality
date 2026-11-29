@@ -66,7 +66,16 @@ class MineVpnService : VpnService() {
             return START_NOT_STICKY
         }
         // ACTION_START、系统"始终开启的 VPN"（action = android.net.VpnService）或进程重建（intent = null）
-        if (state != VpnState.STOPPED) return START_NOT_STICKY
+        if (state != VpnState.STOPPED) {
+            // 已在运行时再次 startForegroundService：仍需调用 startForeground，否则系统会判定超时崩溃。
+            val n = if (state == VpnState.STARTED) {
+                notification.build("已连接", nodeName, withStopAction = true)
+            } else {
+                notification.build("正在连接…", null, withStopAction = false)
+            }
+            startForeground(ServiceNotification.ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+            return START_NOT_STICKY
+        }
         if (prepare(this) != null) {
             // 没有授权时不能以 systemExempted 类型进入前台。调用方（界面/磁贴）应先完成授权。
             setState(VpnState.STOPPED, "没有 VPN 授权，请在应用内重新连接")
@@ -360,6 +369,8 @@ class MineVpnService : VpnService() {
         synchronized(callbacks) {
             state = newState
             lastError = error
+            VpnStatus.state = newState
+            VpnStatus.nodeName = nodeName
             val n = callbacks.beginBroadcast()
             try {
                 for (i in 0 until n) {
@@ -369,6 +380,7 @@ class MineVpnService : VpnService() {
                 callbacks.finishBroadcast()
             }
         }
+        MineTileService.requestUpdate(this)
         if (newState == VpnState.STOPPED) {
             sendBroadcast(
                 Intent(VpnState.ACTION_STOPPED).setPackage(packageName).putExtra(VpnState.EXTRA_ERROR, error),

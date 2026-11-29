@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
             if (state == VpnState.STARTED) vpnError = null
         }
         profile = Store.load(this)
+        handleIntent(intent)
         setContent {
             AppTheme {
                 MainScreen(
@@ -120,6 +121,19 @@ class MainActivity : ComponentActivity() {
             vpnState = VpnState.STOPPED
             vpnError = intent.getStringExtra(VpnState.EXTRA_ERROR)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    /** 磁贴在没有授权/没有节点时打开本页并带上 ACTION_CONNECT。 */
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.action != ACTION_CONNECT) return
+        intent.action = null
+        profile = Store.load(this)
+        if (vpnState == VpnState.STOPPED && profile.selected != null) requestNotificationThenConnect()
     }
 
     override fun onStart() {
@@ -218,6 +232,10 @@ class MainActivity : ComponentActivity() {
 
     private fun copyText(text: String) {
         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("MineReality log", text))
+    }
+
+    companion object {
+        const val ACTION_CONNECT = "com.capsopasme.minereality.CONNECT"
     }
 
     private fun readClipboard(): String =
