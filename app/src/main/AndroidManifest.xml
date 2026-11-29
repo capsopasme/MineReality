@@ -14,6 +14,12 @@
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
 
+    <!-- 外部遥控（Assistant 联动）：只有同签名应用能发；root 不受限制 -->
+    <permission
+        android:name="com.capsopasme.minereality.permission.CONTROL"
+        android:label="控制 MineReality 的 VPN 开关"
+        android:protectionLevel="signature" />
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -83,5 +89,16 @@
                 android:name="android.service.quicksettings.TOGGLEABLE_TILE"
                 android:value="true" />
         </service>
+
+        <!-- 遥控入口：on / off / status，等到真正连上或断开才返回结果 -->
+        <receiver
+            android:name=".vpn.ControlReceiver"
+            android:exported="true"
+            android:permission="com.capsopasme.minereality.permission.CONTROL"
+            android:process=":vpn">
+            <intent-filter>
+                <action android:name="com.capsopasme.minereality.action.CONTROL" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

@@ -415,7 +415,7 @@ class MineVpnService : VpnService() {
             state = newState
             lastError = error
             if (newState != VpnState.STARTED) connectedAt = 0L
-            VpnStatus.update(newState, nodeName)
+            VpnStatus.update(newState, nodeName, error)
             val n = callbacks.beginBroadcast()
             try {
                 for (i in 0 until n) {

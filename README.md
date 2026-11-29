@@ -6,6 +6,7 @@
 - 目标设备：小米 13 / HyperOS 3（Android 16），arm64-v8a，minSdk 33
 - 分应用白名单（系统内核分流，白名单外流量不进 VPN）
 - 状态栏快捷开关磁贴
+- 可被 [Assistant](https://github.com/capsopasme/Assistant) 用语音打开 / 关闭（root 遥控入口，见 docs/PLAN.md §11）
 
 完整设计与 HyperOS 适配要点见 [docs/PLAN.md](docs/PLAN.md)。
 

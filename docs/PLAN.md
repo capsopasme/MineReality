@@ -117,6 +117,7 @@
 | M5 | 进行中：TCP 保活可调 + 测量脚本 |
 | v0.5.1 | 磁贴状态同步、服务生命周期、网络监听与本地 DNS 加固（见下） |
 | v0.6.0 | 界面重做：扁平极简、森林绿、大开关居中（见 §10） |
+| v0.7.0 | 遥控入口（Assistant 联动，见 §11） |
 
 实测后对原规划的修正：
 
@@ -164,3 +165,17 @@ v0.5.1 修正：
 - **二级页**：节点（点选、长按删除、导入时自动读取剪贴板中的 vless 链接）、分应用、设置，统一为"返回 + 大标题 + 细分隔线列表"。
 - **图标**：线条绘制，不引入图标库。
 - **省电**：界面不可见时连接时长停止计时、动画停止、与服务的绑定断开；计时对齐整秒，只在可见时每秒刷新。连接时长由服务提供（连上时刻），切换节点不重置。
+
+## 11. 遥控入口（v0.7.0，Assistant 联动）
+
+`ControlReceiver`（`:vpn` 进程），受 signature 权限 `com.capsopasme.minereality.permission.CONTROL` 保护；root 发送不受限制，所以 Assistant 以 root 调用，两个应用无需同签名。
+
+```sh
+am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
+  -a com.capsopasme.minereality.action.CONTROL --es cmd on|off|status -f 0x10000000
+# → Broadcast completed: result=<code>, data="{"state":"STARTED","node":"…","error":""}"
+```
+
+- 只有 on / off / status，不做"切换"。on/off 等到真正连上/断开（最多 8 / 5 秒）才返回，结果就是真实状态。
+- 结果码：1 成功，2 没有节点，3 没有 VPN 授权，4 系统拒绝后台启动前台服务，5 失败（data.error 为原因），6 超时，7 未知命令。从 1 开始：旧版本没有接收者时 am 打印 result=0 且无 data。
+- 3 / 4 由调用方用 root 修复后重试一次：`appops set com.capsopasme.minereality ACTIVATE_VPN allow`（等同于用户在授权弹窗里点了确定）、`dumpsys deviceidle whitelist +com.capsopasme.minereality`（等同于"忽略电池优化"）。

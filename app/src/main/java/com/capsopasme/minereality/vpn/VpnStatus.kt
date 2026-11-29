@@ -18,14 +18,18 @@ object VpnStatus {
         private set
     @Volatile var version: Long = 0
         private set
+    /** 最近一次停止/失败的原因。 */
+    @Volatile var error: String? = null
+        private set
 
     private val main = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<Runnable>()
 
-    fun update(newState: Int, node: String) {
+    fun update(newState: Int, node: String, lastError: String?) {
         synchronized(this) {
             state = newState
             nodeName = node
+            error = lastError
             version++
         }
         main.post { for (l in listeners) l.run() }
