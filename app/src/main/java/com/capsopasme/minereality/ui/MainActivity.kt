@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
     private var snapshot by mutableStateOf(VpnSnapshot(VpnState.STOPPED, null, "", 0L))
     private var localError by mutableStateOf<String?>(null)
     private var profile by mutableStateOf(Profile())
-    private var visible by mutableStateOf(false)
+    private var onScreen by mutableStateOf(false)
 
     private lateinit var client: VpnClient
 
@@ -110,7 +110,7 @@ class MainActivity : ComponentActivity() {
                     snapshot = snapshot,
                     error = localError ?: snapshot.error.takeIf { snapshot.state == VpnState.STOPPED },
                     profile = profile,
-                    visible = visible,
+                    visible = onScreen,
                     onToggle = ::toggle,
                     onOpenNodes = { startActivity(Intent(this, NodesActivity::class.java)) },
                     onOpenApps = { startActivity(Intent(this, AppsActivity::class.java)) },
@@ -147,14 +147,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        visible = true
+        onScreen = true
         profile = Store.load(this)
         registerReceiver(stoppedReceiver, IntentFilter(VpnState.ACTION_STOPPED), RECEIVER_NOT_EXPORTED)
         client.bind()
     }
 
     override fun onStop() {
-        visible = false
+        onScreen = false
         client.unbind()
         unregisterReceiver(stoppedReceiver)
         super.onStop()
