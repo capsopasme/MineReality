@@ -1,0 +1,255 @@
+package com.capsopasme.minereality.ui
+
+import android.content.ClipboardManager
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.capsopasme.minereality.data.Node
+import com.capsopasme.minereality.data.Profile
+import com.capsopasme.minereality.data.Store
+import com.capsopasme.minereality.data.VlessLink
+import com.capsopasme.minereality.vpn.VpnState
+
+/**
+ * 节点管理：点一下选用（已连接时立即切换），长按删除，右上角导入 vless:// 链接。
+ */
+class NodesActivity : ComponentActivity() {
+
+    private var profile by mutableStateOf(Profile())
+    private var vpnState by mutableIntStateOf(VpnState.STOPPED)
+    private lateinit var client: VpnClient
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        profile = Store.load(this)
+        client = VpnClient(applicationContext) { vpnState = it.state }
+        setContent { AppTheme { NodesScreen() } }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        profile = Store.load(this)
+        client.bind()
+    }
+
+    override fun onStop() {
+        client.unbind()
+        super.onStop()
+    }
+
+    private fun select(node: Node) {
+        if (node.id == profile.selected?.id) return
+        profile = Store.update(this) { it.copy(selectedId = node.id) }
+        if (vpnState == VpnState.STARTED) client.reload()
+    }
+
+    private fun delete(node: Node) {
+        val wasSelected = node.id == profile.selected?.id
+        profile = Store.update(this) { p ->
+            val rest = p.nodes.filterNot { it.id == node.id }
+            p.copy(nodes = rest, selectedId = if (wasSelected) rest.firstOrNull()?.id else p.selectedId)
+        }
+        if (wasSelected && vpnState == VpnState.STARTED) {
+            if (profile.selected != null) client.reload() else client.stop()
+        }
+    }
+
+    /** @return 给对话框显示的错误文本；null 表示全部成功。 */
+    private fun importLinks(text: String): String? {
+        val (nodes, errors) = VlessLink.parseAll(text)
+        if (nodes.isNotEmpty()) {
+            profile = Store.update(this) { p ->
+                p.copy(nodes = p.nodes + nodes, selectedId = p.selectedId ?: nodes.first().id)
+            }
+        }
+        return when {
+            errors.isEmpty() -> null
+            nodes.isEmpty() -> errors.joinToString("\n")
+            else -> "已导入 ${nodes.size} 个，${errors.size} 个失败：\n" + errors.joinToString("\n")
+        }
+    }
+
+    private fun clipboardLinks(): String =
+        getSystemService(ClipboardManager::class.java).primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+            .takeIf { it.contains("vless://", ignoreCase = true) }
+            .orEmpty()
+
+    @Composable
+    private fun NodesScreen() {
+        val p = LocalPalette.current
+        var showImport by remember { mutableStateOf(profile.nodes.isEmpty()) }
+        var pendingDelete by remember { mutableStateOf<Node?>(null) }
+
+        Page(
+            title = "节点",
+            onBack = ::finish,
+            subtitle = if (profile.nodes.isEmpty()) null else "点一下选用，长按删除",
+            actions = { TextAction("导入") { showImport = true } },
+        ) {
+            if (profile.nodes.isEmpty()) {
+                Column(
+                    Modifier.fillMaxSize().padding(horizontal = 40.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text("还没有节点", style = Type.bodyMedium, color = p.text)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "复制 vless:// 链接后点右上角「导入」\n仅支持 TCP + Reality + xtls-rprx-vision",
+                        style = Type.caption,
+                        color = p.text2,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(120.dp))
+                }
+            } else {
+                val selectedId = profile.selected?.id
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = WindowInsets.navigationBars.asPaddingValues(),
+                ) {
+                    item { Hairline(inset = 0.dp) }
+                    items(profile.nodes, key = { it.id }) { node ->
+                        NodeRow(
+                            node = node,
+                            selected = node.id == selectedId,
+                            onClick = { select(node) },
+                            onLongClick = { pendingDelete = node },
+                        )
+                        Hairline()
+                    }
+                }
+            }
+        }
+
+        if (showImport) {
+            ImportDialog(onDismiss = { showImport = false })
+        }
+
+        pendingDelete?.let { node ->
+            FlatDialog(
+                title = "删除节点",
+                onDismiss = { pendingDelete = null },
+                confirm = "删除",
+                destructive = true,
+                onConfirm = {
+                    delete(node)
+                    pendingDelete = null
+                },
+            ) {
+                Text("确定删除「${node.name}」？", style = Type.body, color = p.text2)
+            }
+        }
+    }
+
+    @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    private fun NodeRow(node: Node, selected: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
+        val p = LocalPalette.current
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 64.dp)
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick, onLongClickLabel = "删除")
+                .padding(start = 20.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    node.name,
+                    style = if (selected) Type.bodyMedium else Type.body,
+                    color = p.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "${node.address} · ${node.sni}",
+                    style = Type.caption,
+                    color = p.text2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                if (selected) GlyphIcon(Glyph.Check, p.text)
+            }
+        }
+    }
+
+    @Composable
+    private fun ImportDialog(onDismiss: () -> Unit) {
+        val p = LocalPalette.current
+        // 打开时如果剪贴板里就是 vless 链接，直接填好
+        var text by remember { mutableStateOf(clipboardLinks()) }
+        var message by remember { mutableStateOf<String?>(null) }
+        FlatDialog(
+            title = "导入节点",
+            onDismiss = onDismiss,
+            confirm = "导入",
+            confirmEnabled = text.isNotBlank(),
+            onConfirm = {
+                val result = importLinks(text)
+                if (result == null) onDismiss() else message = result
+            },
+            extra = {
+                TextAction("粘贴") {
+                    text = clipboardLinks().ifEmpty { text }
+                    message = null
+                }
+            },
+        ) {
+            Column {
+                FlatField(
+                    value = text,
+                    onChange = {
+                        text = it
+                        message = null
+                    },
+                    placeholder = "vless://…（可多行）",
+                    singleLine = false,
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                message?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, style = Type.caption, color = p.danger)
+                }
+            }
+        }
+    }
+}

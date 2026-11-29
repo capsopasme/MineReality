@@ -36,6 +36,13 @@
         </activity>
 
         <activity
+            android:name=".ui.NodesActivity"
+            android:exported="false"
+            android:label="节点"
+            android:windowSoftInputMode="adjustResize"
+            android:parentActivityName=".ui.MainActivity" />
+
+        <activity
             android:name=".ui.AppsActivity"
             android:exported="false"
             android:label="分应用代理"
