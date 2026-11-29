@@ -28,9 +28,16 @@ object ConfigBuilder {
         "fc00::/7", "fe80::/10", "ff00::/8",
     )
 
-    fun build(node: Node, settings: Settings): String {
+    /**
+     * @param logFile 内核日志文件。默认只记 warn（极少写入），打开详细日志时记 debug。
+     */
+    fun build(node: Node, settings: Settings, logFile: String): String {
+        val log = JSONObject()
+            .put("level", if (settings.debugLog) "debug" else "warn")
+            .put("timestamp", true)
+            .put("output", logFile)
         val root = JSONObject()
-            .put("log", JSONObject().put("level", "warn").put("timestamp", false))
+            .put("log", log)
             .put("dns", dns(settings))
             .put("inbounds", JSONArray().put(tun(settings)))
             .put("outbounds", JSONArray().put(vless(node)))

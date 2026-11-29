@@ -16,12 +16,15 @@ data class Settings(
     val blockQuic: Boolean = true,
     /** 局域网与私有地址在内核路由层排除。 */
     val bypassLan: Boolean = true,
+    /** 详细日志（debug 级别），仅排查问题时打开。 */
+    val debugLog: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("allowedApps", JSONArray(allowedApps.sorted()))
         .put("ipv6", ipv6)
         .put("blockQuic", blockQuic)
         .put("bypassLan", bypassLan)
+        .put("debugLog", debugLog)
 
     companion object {
         fun fromJson(o: JSONObject?): Settings {
@@ -32,6 +35,7 @@ data class Settings(
                 ipv6 = o.optBoolean("ipv6", false),
                 blockQuic = o.optBoolean("blockQuic", true),
                 bypassLan = o.optBoolean("bypassLan", true),
+                debugLog = o.optBoolean("debugLog", false),
             )
         }
     }

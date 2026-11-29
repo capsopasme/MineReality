@@ -122,7 +122,7 @@ class MineVpnService : VpnService() {
             server.start()
             commandServer = server
             monitor.start()
-            server.startOrReloadService(ConfigBuilder.build(node, profile.settings), overrides(profile.settings))
+            server.startOrReloadService(buildConfig(node, profile.settings, fresh = true), overrides(profile.settings))
             nodeName = node.name
             registerIdleReceiver()
             setState(VpnState.STARTED, null)
@@ -139,7 +139,7 @@ class MineVpnService : VpnService() {
         try {
             val profile = Store.load(this)
             val node = profile.selected ?: throw IllegalStateException("没有可用节点")
-            server.startOrReloadService(ConfigBuilder.build(node, profile.settings), overrides(profile.settings))
+            server.startOrReloadService(buildConfig(node, profile.settings, fresh = false), overrides(profile.settings))
             nodeName = node.name
             notification.update(notification.build("已连接", nodeName, withStopAction = true))
             setState(VpnState.STARTED, null)
@@ -180,12 +180,22 @@ class MineVpnService : VpnService() {
         monitor.stop()
     }
 
+    /** 每次连接重新开始一个日志文件，避免无限增长。 */
+    private fun buildConfig(node: com.capsopasme.minereality.data.Node, settings: Settings, fresh: Boolean): String {
+        val log = BoxFiles.logFile(this)
+        if (fresh) log.delete()
+        return ConfigBuilder.build(node, settings, log.path)
+    }
+
+    /**
+     * 本应用自身必须在 VPN 内：TUN 的 system 栈由本进程内的本地监听 socket 接管 TCP，
+     * 它的回包要经 TUN 送回；若本应用 UID 被排除，回包会走物理网卡，所有 TCP 连接都会失败。
+     * 内核自己的出站 socket 都经过 protect()，不受影响。
+     */
     private fun overrides(settings: Settings) = OverrideOptions().apply {
         autoRedirect = false
         if (settings.allowedApps.isNotEmpty()) {
-            includePackage = StringArray(settings.allowedApps.toList())
-        } else {
-            excludePackage = StringArray(listOf(packageName))
+            includePackage = StringArray((settings.allowedApps + packageName).toList())
         }
     }
 
@@ -252,6 +262,7 @@ class MineVpnService : VpnService() {
             }
             // 白名单里的应用全部卸载时，不能退化成"全部应用走 VPN"。
             if (added == 0) builder.addAllowedApplication(packageName)
+            Log.i(TAG, "per-app: $added packages")
         } else {
             for (pkg in exclude) {
                 runCatching { builder.addDisallowedApplication(pkg) }
@@ -298,7 +309,7 @@ class MineVpnService : VpnService() {
 
     private fun ensureLibbox() {
         if (libboxReady) return
-        val work = File(filesDir, "box").apply { mkdirs() }
+        val work = BoxFiles.workDir(this)
         Libbox.setup(
             SetupOptions().also {
                 it.basePath = filesDir.path
