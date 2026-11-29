@@ -2,7 +2,6 @@ package com.capsopasme.minereality.vpn
 
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.os.Process
 import android.system.OsConstants
 import io.nekohasekai.libbox.BridgeOptions
 import io.nekohasekai.libbox.BridgeSession
@@ -20,7 +19,6 @@ import io.nekohasekai.libbox.StringIterator
 import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.libbox.WIFIState
 import java.net.Inet6Address
-import java.net.InetSocketAddress
 import java.net.InterfaceAddress
 import java.net.NetworkInterface
 import io.nekohasekai.libbox.NetworkInterface as BoxInterface
@@ -49,26 +47,18 @@ class BoxPlatform(
 
     override fun openTun(options: TunOptions): Int = service.openTun(options)
 
+    /**
+     * 安卓平台下内核会对每个新连接查询所属应用（仅用于连接列表展示），每次都是一次到
+     * system_server 的 Binder 调用。分应用已由系统内核完成、我们也不展示连接列表，
+     * 所以直接返回"未知"，省掉每个连接的一次 IPC。
+     */
     override fun findConnectionOwner(
         ipProtocol: Int,
         sourceAddress: String,
         sourcePort: Int,
         destinationAddress: String,
         destinationPort: Int,
-    ): ConnectionOwner {
-        val uid = connectivity.getConnectionOwnerUid(
-            ipProtocol,
-            InetSocketAddress(sourceAddress, sourcePort),
-            InetSocketAddress(destinationAddress, destinationPort),
-        )
-        if (uid == Process.INVALID_UID) error("connection owner not found")
-        val packages = service.packageManager.getPackagesForUid(uid)?.toList().orEmpty()
-        return ConnectionOwner().apply {
-            userId = uid
-            userName = packages.firstOrNull().orEmpty()
-            setAndroidPackageNames(StringArray(packages))
-        }
-    }
+    ): ConnectionOwner = ConnectionOwner().apply { userId = -1 }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         monitor.setListener(listener)

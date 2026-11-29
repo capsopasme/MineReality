@@ -56,6 +56,8 @@ object ConfigBuilder {
             // 只用来解析节点自身的域名，走系统解析器和真实网络。
             .put(JSONObject().put("type", "local").put("tag", "local"))
         val rules = JSONArray()
+            // 部分应用反复发 ANY 查询，上游只会回 NOTIMP：本地直接回答，省掉经代理的往返。
+            .put(JSONObject().put("query_type", JSONArray().put("ANY")).put("action", "predefined").put("rcode", "NOTIMP"))
         if (!settings.ipv6) {
             rules.put(
                 JSONObject().put("query_type", JSONArray().put("AAAA")).put("action", "predefined").put("rcode", "NOERROR"),

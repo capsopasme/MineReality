@@ -109,6 +109,7 @@ class MainActivity : ComponentActivity() {
                     onDebugLog = ::setDebugLog,
                     readLog = ::readLog,
                     copyText = ::copyText,
+                    onOpenApps = { startActivity(Intent(this, AppsActivity::class.java)) },
                 )
             }
         }
@@ -226,7 +227,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun AppTheme(content: @Composable () -> Unit) {
+internal fun AppTheme(content: @Composable () -> Unit) {
     val ctx = LocalContext.current
     val scheme = if (isSystemInDarkTheme()) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
     MaterialTheme(colorScheme = scheme, content = content)
@@ -246,6 +247,7 @@ private fun MainScreen(
     onDebugLog: (Boolean) -> Unit,
     readLog: () -> String,
     copyText: (String) -> Unit,
+    onOpenApps: () -> Unit,
 ) {
     var showImport by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
@@ -257,6 +259,24 @@ private fun MainScreen(
             verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             item { StatusCard(state, error, profile.selected, onToggle) }
+            item {
+                val count = profile.settings.allowedApps.size
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenApps).padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("分应用代理", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (count == 0) "未选择应用：所有应用都走代理" else "已选 $count 个应用，其余应用不经过 VPN",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (count == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("选择", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                }
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
+            }
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp),
