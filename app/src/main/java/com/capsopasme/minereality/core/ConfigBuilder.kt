@@ -21,8 +21,9 @@ object ConfigBuilder {
 
     private const val REMOTE_DNS = "1.1.1.1"
 
+    // 不能包含回环地址：VpnService.Builder.excludeRoute 遇到回环直接抛 "Bad address"（回环本来也不走 TUN）。
     private val PRIVATE_ROUTES = listOf(
-        "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+        "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16",
         "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
         "fc00::/7", "fe80::/10", "ff00::/8",
     )

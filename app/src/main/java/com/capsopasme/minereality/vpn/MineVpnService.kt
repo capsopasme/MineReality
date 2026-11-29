@@ -221,10 +221,20 @@ class MineVpnService : VpnService() {
             } else {
                 builder.addRoute("::", 0)
             }
-            val e4 = options.inet4RouteExcludeAddress
-            while (e4.hasNext()) builder.excludeRoute(e4.next().toIpPrefix())
-            val e6 = options.inet6RouteExcludeAddress
-            while (e6.hasNext()) builder.excludeRoute(e6.next().toIpPrefix())
+            // 排除路由失败只跳过该条（最坏是这段地址多走一次 TUN），不让整个连接失败。
+            val excludes = buildList {
+                val e4 = options.inet4RouteExcludeAddress
+                while (e4.hasNext()) add(e4.next())
+                val e6 = options.inet6RouteExcludeAddress
+                while (e6.hasNext()) add(e6.next())
+            }
+            for (prefix in excludes) {
+                try {
+                    builder.excludeRoute(prefix.toIpPrefix())
+                } catch (e: IllegalArgumentException) {
+                    Log.w(TAG, "skip exclude route ${prefix.address()}/${prefix.prefix()}: ${e.message}")
+                }
+            }
         }
 
         // 分应用：由系统内核分流，白名单外的流量根本不进 TUN。
@@ -347,6 +357,11 @@ class MineVpnService : VpnService() {
             } finally {
                 callbacks.finishBroadcast()
             }
+        }
+        if (newState == VpnState.STOPPED) {
+            sendBroadcast(
+                Intent(VpnState.ACTION_STOPPED).setPackage(packageName).putExtra(VpnState.EXTRA_ERROR, error),
+            )
         }
     }
 

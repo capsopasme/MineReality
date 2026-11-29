@@ -1,7 +1,11 @@
 package com.capsopasme.minereality.ui
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Bundle
@@ -99,14 +103,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val stoppedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            vpnState = VpnState.STOPPED
+            vpnError = intent.getStringExtra(VpnState.EXTRA_ERROR)
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         profile = Store.load(this)
+        registerReceiver(stoppedReceiver, IntentFilter(VpnState.ACTION_STOPPED), RECEIVER_NOT_EXPORTED)
         client.bind()
     }
 
     override fun onStop() {
         client.unbind()
+        unregisterReceiver(stoppedReceiver)
         super.onStop()
     }
 
