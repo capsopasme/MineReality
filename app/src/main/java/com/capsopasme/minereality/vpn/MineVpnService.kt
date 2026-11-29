@@ -54,7 +54,9 @@ class MineVpnService : VpnService() {
     // 以下字段只在控制线程访问
     private var commandServer: CommandServer? = null
     private var tunFd: ParcelFileDescriptor? = null
-    private var nodeName: String = ""
+    @Volatile private var nodeName: String = ""
+    /** 连上时的 elapsedRealtime，未连接为 0；切换节点（重载）不重置。 */
+    @Volatile private var connectedAt = 0L
     private var idleReceiverRegistered = false
 
     override fun onCreate() {
@@ -161,6 +163,7 @@ class MineVpnService : VpnService() {
             server.startOrReloadService(buildConfig(node, profile.settings, fresh = true), overrides(profile.settings))
             nodeName = node.name
             registerIdleReceiver()
+            connectedAt = android.os.SystemClock.elapsedRealtime()
             setState(VpnState.STARTED, null)
             notification.update(notification.build("已连接", nodeName, withStopAction = true))
         } catch (e: Throwable) {
@@ -411,11 +414,12 @@ class MineVpnService : VpnService() {
         synchronized(callbacks) {
             state = newState
             lastError = error
+            if (newState != VpnState.STARTED) connectedAt = 0L
             VpnStatus.update(newState, nodeName)
             val n = callbacks.beginBroadcast()
             try {
                 for (i in 0 until n) {
-                    runCatching { callbacks.getBroadcastItem(i).onStateChanged(newState, error) }
+                    runCatching { callbacks.getBroadcastItem(i).onStateChanged(newState, error, nodeName, connectedAt) }
                 }
             } finally {
                 callbacks.finishBroadcast()
@@ -446,7 +450,7 @@ class MineVpnService : VpnService() {
 
         override fun registerCallback(callback: IVpnCallback) {
             synchronized(callbacks) { callbacks.register(callback) }
-            runCatching { callback.onStateChanged(state, lastError) }
+            runCatching { callback.onStateChanged(state, lastError, nodeName, connectedAt) }
         }
 
         override fun unregisterCallback(callback: IVpnCallback) {

@@ -12,6 +12,9 @@ import com.capsopasme.minereality.IVpnService
 import com.capsopasme.minereality.vpn.MineVpnService
 import com.capsopasme.minereality.vpn.VpnState
 
+/** 服务推给界面的状态。 */
+data class VpnSnapshot(val state: Int, val error: String?, val node: String, val connectedAt: Long)
+
 /**
  * 界面侧与 `:vpn` 进程的连接。
  *
@@ -20,15 +23,15 @@ import com.capsopasme.minereality.vpn.VpnState
  */
 class VpnClient(
     private val context: Context,
-    private val onChange: (state: Int, error: String?) -> Unit,
+    private val onChange: (VpnSnapshot) -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private var service: IVpnService? = null
     private var bound = false
 
     private val callback = object : IVpnCallback.Stub() {
-        override fun onStateChanged(state: Int, error: String?) {
-            main.post { onChange(state, error) }
+        override fun onStateChanged(state: Int, error: String?, node: String?, connectedAt: Long) {
+            main.post { onChange(VpnSnapshot(state, error, node.orEmpty(), connectedAt)) }
         }
     }
 
@@ -42,7 +45,7 @@ class VpnClient(
         override fun onServiceDisconnected(name: ComponentName?) {
             // :vpn 进程意外退出
             service = null
-            onChange(VpnState.STOPPED, null)
+            onChange(VpnSnapshot(VpnState.STOPPED, null, "", 0L))
         }
 
         override fun onBindingDied(name: ComponentName?) {

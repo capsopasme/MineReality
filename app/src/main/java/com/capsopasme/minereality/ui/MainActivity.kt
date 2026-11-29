@@ -2,68 +2,85 @@ package com.capsopasme.minereality.ui
 
 import android.Manifest
 import android.content.BroadcastReceiver
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Scaffold
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.capsopasme.minereality.BuildConfig
-import com.capsopasme.minereality.data.Node
 import com.capsopasme.minereality.data.Profile
 import com.capsopasme.minereality.data.Store
-import com.capsopasme.minereality.data.VlessLink
 import com.capsopasme.minereality.vpn.VpnState
+import kotlinx.coroutines.delay
 
+/**
+ * 主页：中间一个大开关，下面是节点与分应用两个入口。
+ *
+ * 省电：界面不可见时（onStop 之后）连接时长停止计时、动画停止，绑定也断开，零后台活动。
+ */
 class MainActivity : ComponentActivity() {
 
-    private var vpnState by mutableIntStateOf(VpnState.STOPPED)
-    private var vpnError by mutableStateOf<String?>(null)
+    private var snapshot by mutableStateOf(VpnSnapshot(VpnState.STOPPED, null, "", 0L))
+    private var localError by mutableStateOf<String?>(null)
     private var profile by mutableStateOf(Profile())
+    private var onScreen by mutableStateOf(false)
 
     private lateinit var client: VpnClient
 
@@ -71,7 +88,7 @@ class MainActivity : ComponentActivity() {
         if (VpnService.prepare(this) == null) {
             client.start()
         } else {
-            vpnError = "未授予 VPN 权限"
+            localError = "未授予 VPN 权限"
         }
     }
 
@@ -81,24 +98,21 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        client = VpnClient(applicationContext) { state, error ->
-            vpnState = state
-            if (state != VpnState.STARTED) vpnError = error
-            if (state == VpnState.STARTED) vpnError = null
+        client = VpnClient(applicationContext) { s ->
+            snapshot = s
+            if (s.state != VpnState.STOPPED) localError = null
         }
         profile = Store.load(this)
         handleIntent(intent)
         setContent {
             AppTheme {
                 MainScreen(
-                    state = vpnState,
-                    error = vpnError,
+                    snapshot = snapshot,
+                    error = localError ?: snapshot.error.takeIf { snapshot.state == VpnState.STOPPED },
                     profile = profile,
+                    visible = onScreen,
                     onToggle = ::toggle,
-                    onSelect = ::select,
-                    onDelete = ::delete,
-                    onImport = ::importLinks,
-                    readClipboard = ::readClipboard,
+                    onOpenNodes = { startActivity(Intent(this, NodesActivity::class.java)) },
                     onOpenApps = { startActivity(Intent(this, AppsActivity::class.java)) },
                     onOpenSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
                 )
@@ -106,10 +120,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 启动失败往往在绑定完成之前就结束了，错误信息靠这条应用内广播补上。 */
     private val stoppedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            vpnState = VpnState.STOPPED
-            vpnError = intent.getStringExtra(VpnState.EXTRA_ERROR)
+            snapshot = VpnSnapshot(VpnState.STOPPED, intent.getStringExtra(VpnState.EXTRA_ERROR), snapshot.node, 0L)
         }
     }
 
@@ -123,26 +137,41 @@ class MainActivity : ComponentActivity() {
         if (intent?.action != ACTION_CONNECT) return
         intent.action = null
         profile = Store.load(this)
-        if (vpnState == VpnState.STOPPED && profile.selected != null) requestNotificationThenConnect()
+        if (snapshot.state != VpnState.STOPPED) return
+        if (profile.selected == null) {
+            startActivity(Intent(this, NodesActivity::class.java))
+        } else {
+            requestNotificationThenConnect()
+        }
     }
 
     override fun onStart() {
         super.onStart()
+        onScreen = true
         profile = Store.load(this)
         registerReceiver(stoppedReceiver, IntentFilter(VpnState.ACTION_STOPPED), RECEIVER_NOT_EXPORTED)
         client.bind()
     }
 
     override fun onStop() {
+        onScreen = false
         client.unbind()
         unregisterReceiver(stoppedReceiver)
         super.onStop()
     }
 
     private fun toggle() {
-        when (vpnState) {
-            VpnState.STOPPED -> requestNotificationThenConnect()
-            VpnState.STARTED -> client.stop()
+        localError = null
+        when (snapshot.state) {
+            VpnState.STOPPED -> {
+                if (profile.selected == null) {
+                    startActivity(Intent(this, NodesActivity::class.java))
+                } else {
+                    requestNotificationThenConnect()
+                }
+            }
+            // 连接中也允许点：表示取消
+            VpnState.STARTED, VpnState.STARTING -> client.stop()
             else -> {}
         }
     }
@@ -160,278 +189,244 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connect() {
-        if (profile.selected == null) {
-            vpnError = "请先导入节点"
-            return
-        }
-        vpnError = null
+        if (profile.selected == null) return
+        // 先显示"正在连接"，服务的回调随后接管
+        snapshot = snapshot.copy(state = VpnState.STARTING, error = null)
         val intent = VpnService.prepare(this)
-        if (intent != null) vpnPermission.launch(intent) else client.start()
-    }
-
-    private fun select(node: Node) {
-        if (node.id == profile.selected?.id) return
-        profile = Store.update(this) { it.copy(selectedId = node.id) }
-        if (vpnState == VpnState.STARTED) client.reload()
-    }
-
-    private fun delete(node: Node) {
-        val wasSelected = node.id == profile.selected?.id
-        profile = Store.update(this) { p ->
-            val rest = p.nodes.filterNot { it.id == node.id }
-            p.copy(nodes = rest, selectedId = if (wasSelected) rest.firstOrNull()?.id else p.selectedId)
-        }
-        if (wasSelected && vpnState == VpnState.STARTED) {
-            if (profile.selected != null) client.reload() else client.stop()
-        }
-    }
-
-    /** 返回给对话框显示的结果文本。 */
-    private fun importLinks(text: String): String? {
-        val (nodes, errors) = VlessLink.parseAll(text)
-        if (nodes.isNotEmpty()) {
-            profile = Store.update(this) { p ->
-                p.copy(nodes = p.nodes + nodes, selectedId = p.selectedId ?: nodes.first().id)
-            }
-        }
-        return when {
-            errors.isEmpty() -> null
-            nodes.isEmpty() -> errors.joinToString("\n")
-            else -> "已导入 ${nodes.size} 个，${errors.size} 个失败：\n" + errors.joinToString("\n")
+        if (intent != null) {
+            snapshot = snapshot.copy(state = VpnState.STOPPED)
+            vpnPermission.launch(intent)
+        } else {
+            client.start()
         }
     }
 
     companion object {
         const val ACTION_CONNECT = "com.capsopasme.minereality.CONNECT"
     }
-
-    private fun readClipboard(): String =
-        getSystemService(ClipboardManager::class.java).primaryClip
-            ?.takeIf { it.itemCount > 0 }
-            ?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
 }
 
-@Composable
-internal fun AppTheme(content: @Composable () -> Unit) {
-    val ctx = LocalContext.current
-    val scheme = if (isSystemInDarkTheme()) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
-    MaterialTheme(colorScheme = scheme, content = content)
-}
+// ---------------------------------------------------------------- 界面
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainScreen(
-    state: Int,
+    snapshot: VpnSnapshot,
     error: String?,
     profile: Profile,
+    visible: Boolean,
     onToggle: () -> Unit,
-    onSelect: (Node) -> Unit,
-    onDelete: (Node) -> Unit,
-    onImport: (String) -> String?,
-    readClipboard: () -> String,
+    onOpenNodes: () -> Unit,
     onOpenApps: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    var showImport by remember { mutableStateOf(false) }
-    var pendingDelete by remember { mutableStateOf<Node?>(null) }
+    val p = LocalPalette.current
+    val state = snapshot.state
+    val view = LocalView.current
 
-    Scaffold(topBar = { TopAppBar(title = { Text("MineReality") }) }) { padding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            verticalArrangement = Arrangement.spacedBy(0.dp),
+    // 连接结果的触觉反馈：成功一下确认，失败一下拒绝
+    var previous by remember { mutableIntStateOf(state) }
+    LaunchedEffect(state) {
+        if (previous == VpnState.STARTING && state == VpnState.STARTED) {
+            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        } else if (previous == VpnState.STARTING && state == VpnState.STOPPED) {
+            view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+        }
+        previous = state
+    }
+
+    val nodeName = snapshot.node.takeIf { state == VpnState.STARTED && it.isNotEmpty() } ?: profile.selected?.name
+
+    Column(Modifier.fillMaxSize().background(p.bg).statusBarsPadding().navigationBarsPadding()) {
+        Row(
+            Modifier.fillMaxWidth().height(56.dp).padding(start = 20.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            item { StatusCard(state, error, profile.selected, onToggle) }
-            item {
-                val count = profile.settings.allowedApps.size
-                Row(
-                    modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenApps).padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("分应用代理", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            if (count == 0) "未选择应用：所有应用都走代理" else "已选 $count 个应用，其余应用不经过 VPN",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (count == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Text("选择", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                }
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSettings).padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("设置", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "连接选项、后台保活、诊断日志",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Text("打开", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                }
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
-            }
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("节点", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { showImport = true }) { Text("导入") }
-                }
-            }
-            if (profile.nodes.isEmpty()) {
-                item {
-                    Text(
-                        "还没有节点。点击「导入」粘贴 vless:// 链接（TCP + Reality + xtls-rprx-vision）。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                    )
-                }
-            }
-            items(profile.nodes, key = { it.id }) { node ->
-                NodeRow(
-                    node = node,
-                    selected = node.id == profile.selected?.id,
-                    onSelect = { onSelect(node) },
-                    onDelete = { pendingDelete = node },
-                )
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
-            }
-            item {
-                Text(
-                    "MineReality ${BuildConfig.VERSION_NAME} · sing-box ${BuildConfig.SING_BOX_VERSION}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.padding(20.dp),
-                )
-            }
+            Text("MineReality", style = Type.bodyMedium.copy(fontSize = Type.status.fontSize), color = p.text, modifier = Modifier.weight(1f))
+            GlyphButton(Glyph.Settings, "设置", onOpenSettings)
         }
-    }
 
-    if (showImport) {
-        ImportDialog(
-            onDismiss = { showImport = false },
-            onImport = onImport,
-            readClipboard = readClipboard,
-        )
-    }
+        Spacer(Modifier.weight(1f))
 
-    pendingDelete?.let { node ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text("删除节点") },
-            text = { Text("确定删除「${node.name}」？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    onDelete(node)
-                    pendingDelete = null
-                }) { Text("删除") }
+        PowerButton(
+            state = state,
+            animate = visible,
+            onClick = {
+                view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                onToggle()
             },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+        )
+
+        Spacer(Modifier.height(32.dp))
+
+        val statusColor by animateColorAsState(if (state == VpnState.STARTED) p.accent else p.text, tween(300), label = "status")
+        Text(
+            when (state) {
+                VpnState.STARTED -> "已连接"
+                VpnState.STARTING -> "正在连接"
+                VpnState.STOPPING -> "正在断开"
+                else -> "未连接"
+            },
+            style = Type.status,
+            color = statusColor,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(6.dp))
+        val sub = when {
+            nodeName == null -> "尚未导入节点"
+            state == VpnState.STARTED && snapshot.connectedAt > 0 ->
+                "$nodeName · ${elapsedText(snapshot.connectedAt, ticking = visible)}"
+            else -> nodeName
+        }
+        Text(
+            sub,
+            style = Type.body,
+            color = p.text2,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp),
+        )
+        // 错误占位固定高度，出现/消失时界面不跳动
+        Box(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 32.dp, vertical = 6.dp), contentAlignment = Alignment.TopCenter) {
+            if (!error.isNullOrBlank()) {
+                Text(error, style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
+        Spacer(Modifier.weight(1.2f))
+
+        Hairline(inset = 0.dp)
+        NavRow("节点", profile.selected?.name ?: "未导入", onOpenNodes)
+        Hairline()
+        val count = profile.settings.allowedApps.size
+        NavRow("分应用代理", if (count == 0) "全部应用" else "$count 个", onOpenApps)
+        Hairline(inset = 0.dp)
+        Text(
+            "${BuildConfig.VERSION_NAME} · sing-box ${BuildConfig.SING_BOX_VERSION}",
+            style = Type.footnote,
+            color = p.text3,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+        )
+    }
+}
+
+/**
+ * 连接时长 HH:MM:SS。只在界面可见时每秒刷新（对齐到整秒），不可见时停止，不产生任何后台唤醒。
+ */
+@Composable
+private fun elapsedText(connectedAt: Long, ticking: Boolean): String {
+    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(connectedAt, ticking) {
+        if (!ticking) return@LaunchedEffect
+        while (true) {
+            now = SystemClock.elapsedRealtime()
+            delay(1000 - (now - connectedAt).mod(1000L))
+        }
+    }
+    val s = ((now - connectedAt) / 1000).coerceAtLeast(0)
+    return "%02d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60)
+}
+
+/**
+ * 大圆开关。
+ * - 未连接：细圆环 + 正文色电源符号
+ * - 连接中 / 断开中：圆环上一段缓慢转动的弧（只在界面可见时转动）
+ * - 已连接：森林绿实心圆 + 反色电源符号
+ */
+@Composable
+private fun PowerButton(state: Int, animate: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val p = LocalPalette.current
+    val on = state == VpnState.STARTED
+    val busy = state == VpnState.STARTING || state == VpnState.STOPPING
+    val fill by animateColorAsState(if (on) p.accent else p.bg, tween(320), label = "fill")
+    val ring by animateColorAsState(if (on) p.accent else p.ring, tween(320), label = "ring")
+    val glyph by animateColorAsState(
+        when {
+            on -> p.onAccent
+            busy -> p.text2
+            else -> p.text
+        },
+        tween(320),
+        label = "glyph",
+    )
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.95f else 1f,
+        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        label = "press",
+    )
+
+    Box(
+        modifier
+            .size(184.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .background(fill)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = state != VpnState.STOPPING,
+                role = Role.Button,
+                onClickLabel = if (on || busy) "断开" else "连接",
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.fillMaxSize()) {
+            val w = 1.5.dp.toPx()
+            drawCircle(ring, radius = size.minDimension / 2 - w / 2, style = Stroke(w))
+        }
+        if (busy && animate) BusyArc(p.text)
+        PowerGlyph(glyph)
+    }
+}
+
+@Composable
+private fun BusyArc(color: Color) {
+    val t = rememberInfiniteTransition(label = "busy")
+    val angle by t.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        label = "angle",
+    )
+    Canvas(Modifier.fillMaxSize()) {
+        val w = 2.dp.toPx()
+        val inset = w / 2
+        drawArc(
+            color = color,
+            startAngle = angle - 90f,
+            sweepAngle = 64f,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = Size(size.width - w, size.height - w),
+            style = Stroke(w, cap = StrokeCap.Round),
         )
     }
 }
 
 @Composable
-private fun StatusCard(state: Int, error: String?, node: Node?, onToggle: () -> Unit) {
-    val (label, button) = when (state) {
-        VpnState.STARTED -> "已连接" to "断开"
-        VpnState.STARTING -> "正在连接…" to "连接中"
-        VpnState.STOPPING -> "正在断开…" to "断开中"
-        else -> "未连接" to "连接"
+private fun PowerGlyph(color: Color) {
+    Canvas(Modifier.size(52.dp)) {
+        val w = 2.6.dp.toPx()
+        val r = size.minDimension / 2 - w
+        val c = center
+        drawArc(
+            color = color,
+            startAngle = -58f,
+            sweepAngle = 296f,
+            useCenter = false,
+            topLeft = Offset(c.x - r, c.y - r),
+            size = Size(r * 2, r * 2),
+            style = Stroke(w, cap = StrokeCap.Round),
+        )
+        drawLine(color, Offset(c.x, c.y - r - w * 0.4f), Offset(c.x, c.y - r * 0.12f), w, StrokeCap.Round)
     }
-    val active = state == VpnState.STARTED
-    Card(
-        modifier = Modifier.fillMaxWidth().padding(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-    ) {
-        Column(Modifier.padding(20.dp)) {
-            Text(label, style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                node?.name ?: "未选择节点",
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (!error.isNullOrBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-            Spacer(Modifier.height(16.dp))
-            val enabled = state == VpnState.STOPPED || state == VpnState.STARTED
-            if (active) {
-                FilledTonalButton(onClick = onToggle, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text(button) }
-            } else {
-                Button(onClick = onToggle, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text(button) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NodeRow(node: Node, selected: Boolean, onSelect: () -> Unit, onDelete: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onSelect).padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected, onClick = onSelect)
-        Column(Modifier.weight(1f)) {
-            Text(node.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                "${node.address} · ${node.sni}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        TextButton(onClick = onDelete) { Text("删除") }
-    }
-}
-
-@Composable
-private fun ImportDialog(onDismiss: () -> Unit, onImport: (String) -> String?, readClipboard: () -> String) {
-    var text by remember { mutableStateOf("") }
-    var message by remember { mutableStateOf<String?>(null) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("导入节点") },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = {
-                        text = it
-                        message = null
-                    },
-                    placeholder = { Text("vless://…（可多行）") },
-                    minLines = 3,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                TextButton(onClick = { text = readClipboard() }) { Text("从剪贴板粘贴") }
-                message?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = text.isNotBlank(),
-                onClick = {
-                    val result = onImport(text)
-                    if (result == null) onDismiss() else message = result
-                },
-            ) { Text("导入") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-    )
 }

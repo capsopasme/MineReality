@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#1F3D2B</color>
+    <!-- 与界面背景一致，启动时不闪白 -->
+    <color name="window_bg">#FAFAF8</color>
 </resources>

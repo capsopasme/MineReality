@@ -13,34 +13,20 @@ import android.provider.Settings as SystemSettings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.capsopasme.minereality.data.Settings
 import com.capsopasme.minereality.data.Store
@@ -63,7 +49,7 @@ class SettingsActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         settings = Store.load(this).settings
         initial = settings
-        client = VpnClient(applicationContext) { _, _ -> }
+        client = VpnClient(applicationContext) { }
         setContent { AppTheme { SettingsScreen() } }
     }
 
@@ -147,161 +133,108 @@ class SettingsActivity : ComponentActivity() {
         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("MineReality log", text))
     }
 
-    @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun SettingsScreen() {
+        val p = LocalPalette.current
         var showLog by remember { mutableStateOf(false) }
-        Scaffold(topBar = { TopAppBar(title = { Text("设置") }) }) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())) {
-                Section("连接")
-                SwitchRow(
-                    "服务端支持 IPv6",
-                    "关闭时 IPv6 流量在本机直接拒绝、DNS 只返回 IPv4，防止绕过代理",
-                    settings.ipv6,
-                ) { v -> update { it.copy(ipv6 = v) } }
+        Page(title = "设置", onBack = ::finish) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(bottom = 24.dp),
+            ) {
+                SectionLabel("连接")
+                Hairline(inset = 0.dp)
                 SwitchRow(
                     "屏蔽 QUIC",
-                    "让浏览器和视频应用改用 TCP；经 VLESS 隧道的 QUIC 更慢也更费电",
+                    "让浏览器和视频改用 TCP，经隧道更快也更省电",
                     settings.blockQuic,
                 ) { v -> update { it.copy(blockQuic = v) } }
+                Hairline()
                 SwitchRow(
                     "局域网不走代理",
-                    "私有地址在系统路由层排除，投屏、局域网传输不受影响",
+                    "投屏、局域网传输不受影响",
                     settings.bypassLan,
                 ) { v -> update { it.copy(bypassLan = v) } }
-                Column(Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
-                    Text("TCP 保活", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "到节点的连接空闲多久后开始探测。调大可减少锁屏时的基带唤醒；" +
-                            "若锁屏后推送变慢或长连接断开，再调回 5 分钟",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row {
-                        listOf(5, 10, 15, 30).forEach { m ->
-                            FilterChip(
-                                selected = settings.keepAliveMinutes == m,
-                                onClick = { update { it.copy(keepAliveMinutes = m) } },
-                                label = { Text("$m 分钟") },
-                                modifier = Modifier.padding(end = 8.dp),
-                            )
-                        }
-                    }
-                }
+                Hairline()
+                SwitchRow(
+                    "服务端支持 IPv6",
+                    "关闭时 IPv6 在本机直接拒绝，防止绕过代理",
+                    settings.ipv6,
+                ) { v -> update { it.copy(ipv6 = v) } }
+                Hairline(inset = 0.dp)
                 strictPrivateDns?.let { server ->
-                    Hint("检测到私人 DNS 为严格模式（$server）。仍可正常使用，但建议在系统设置中改为「自动」或关闭，以免多一层加密开销。")
+                    Note("私人 DNS 为严格模式（$server）。可以正常使用，但建议在系统设置里改为「自动」或关闭，省一层加密。")
                 }
 
-                Section("后台与自启（HyperOS）")
-                ActionRow(
+                SectionLabel("TCP 保活间隔")
+                Segmented(listOf(5, 10, 15, 30), settings.keepAliveMinutes, { "$it 分钟" }) { m ->
+                    update { it.copy(keepAliveMinutes = m) }
+                }
+                Note("间隔越长，锁屏时唤醒基带越少。如果锁屏后推送变慢或长连接断开，调回 5 分钟。")
+
+                SectionLabel("后台与自启（HyperOS）")
+                Hairline(inset = 0.dp)
+                DetailRow(
                     "忽略电池优化",
                     if (ignoringBattery) "已忽略" else "未忽略：深度休眠时可能被限制网络",
                     warn = !ignoringBattery,
                     onClick = ::requestIgnoreBattery,
                 )
-                ActionRow(
-                    "省电策略",
-                    "在打开的页面中选择「无限制」",
-                    onClick = ::openPowerPolicy,
-                )
-                ActionRow(
-                    "自启动与应用详情",
-                    "允许自启动；在最近任务中给本应用加锁可进一步避免被清理",
-                    onClick = { launch(appDetails(), appDetails()) },
-                )
-                ActionRow(
+                Hairline()
+                DetailRow("省电策略", "在打开的页面中选择「无限制」", onClick = ::openPowerPolicy)
+                Hairline()
+                DetailRow("自启动与应用详情", "允许自启动；最近任务里给本应用加锁", onClick = { launch(appDetails(), appDetails()) })
+                Hairline()
+                DetailRow(
                     "始终开启的 VPN",
-                    "在系统 VPN 设置里为 MineReality 打开「始终开启」：开机自动连接，进程意外退出后由系统拉起。" +
-                        "不要同时给其他 VPN 应用开启。",
+                    "开机自动连接，进程意外退出后由系统拉起。不要同时给其他 VPN 开启",
                     onClick = { launch(Intent(SystemSettings.ACTION_VPN_SETTINGS), Intent(SystemSettings.ACTION_WIRELESS_SETTINGS)) },
                 )
+                Hairline(inset = 0.dp)
 
-                Section("诊断")
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("详细日志", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "仅排查问题时打开，会增加耗电；离开本页后生效",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    TextButton(onClick = { showLog = true }) { Text("查看") }
-                    Switch(checked = settings.debugLog, onCheckedChange = { v -> update { it.copy(debugLog = v) } })
-                }
+                SectionLabel("诊断")
+                Hairline(inset = 0.dp)
+                SwitchRow(
+                    "详细日志",
+                    "仅排查问题时打开，会增加耗电；离开本页后生效",
+                    settings.debugLog,
+                ) { v -> update { it.copy(debugLog = v) } }
+                Hairline()
+                NavRow("查看内核日志", onClick = { showLog = true })
+                Hairline(inset = 0.dp)
             }
         }
 
         if (showLog) {
             var content by remember { mutableStateOf(readLog()) }
-            AlertDialog(
-                onDismissRequest = { showLog = false },
-                title = { Text("内核日志") },
-                text = {
-                    Text(
-                        content,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState(Int.MAX_VALUE)),
-                    )
-                },
-                confirmButton = { TextButton(onClick = { copyText(content) }) { Text("复制") } },
-                dismissButton = {
-                    Row {
-                        TextButton(onClick = { content = readLog() }) { Text("刷新") }
-                        TextButton(onClick = { showLog = false }) { Text("关闭") }
-                    }
-                },
-            )
-        }
-    }
-
-    @Composable
-    private fun Section(title: String) {
-        Text(
-            title,
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 20.dp, top = 20.dp, bottom = 4.dp),
-        )
-    }
-
-    @Composable
-    private fun SwitchRow(title: String, summary: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-        Row(
-            modifier = Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(horizontal = 20.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge)
-                Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlatDialog(
+                title = "内核日志",
+                onDismiss = { showLog = false },
+                confirm = "复制",
+                onConfirm = { copyText(content) },
+                dismiss = "关闭",
+                extra = { TextAction("刷新") { content = readLog() } },
+            ) {
+                Text(
+                    content,
+                    style = Type.mono,
+                    color = p.text2,
+                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState(Int.MAX_VALUE)),
+                )
             }
-            Switch(checked = checked, onCheckedChange = onChange)
         }
     }
 
     @Composable
-    private fun ActionRow(title: String, summary: String, warn: Boolean = false, onClick: () -> Unit) {
-        Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 10.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                summary,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (warn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp), color = Color.Transparent)
-    }
-
-    @Composable
-    private fun Hint(text: String) {
+    private fun Note(text: String) {
         Text(
             text,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.tertiary,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            style = Type.footnote,
+            color = LocalPalette.current.text2,
+            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp),
         )
     }
 }
