@@ -203,6 +203,16 @@ class NodesActivity : ComponentActivity() {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (node.usesDomain) {
+                    // 连接前经运营商 DNS 明文解析，运营商能看到这个域名
+                    Text(
+                        "服务器是域名，会被运营商 DNS 看到；建议改用 IP",
+                        style = Type.caption,
+                        color = p.danger,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                 if (selected) GlyphIcon(Glyph.Check, p.text)

@@ -71,7 +71,7 @@ object VlessLink {
             fail("short id 格式错误")
         }
 
-        val fp = q["fp"].orEmpty().lowercase().let { if (it in Node.FINGERPRINTS) it else Node.DEFAULT_FINGERPRINT }
+        val fp = Node.normalizeFingerprint(q["fp"])
 
         val name = uri.rawFragment?.let(::decode)?.trim().orEmpty()
             .ifEmpty { if (host.contains(':')) "[$host]:$port" else "$host:$port" }

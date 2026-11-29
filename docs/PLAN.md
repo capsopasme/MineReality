@@ -36,7 +36,7 @@
 ## 4. 功能
 
 ### 4.1 VLESS-Reality
-- 组合：TCP + `flow: xtls-rprx-vision` + uTLS（默认 chrome）+ Reality（`pbk` / `sid` / `sni` / `spx`），UDP 用 `xudp`。
+- 组合：TCP + `flow: xtls-rprx-vision` + uTLS（只允许 chrome / firefox / safari / edge，其余含 `random` / `randomized` 一律回落 chrome）+ Reality（`pbk` / `sid` / `sni` / `spx`），UDP 用 `xudp`。
 - vision 与 mux 互斥 → 不提供 mux。
 - sing-box 不支持 Xray 的 XHTTP 传输。
 - 导入：`vless://` 链接（逐字段报错）、手动表单；扫码为可选。
@@ -118,6 +118,7 @@
 | v0.5.1 | 磁贴状态同步、服务生命周期、网络监听与本地 DNS 加固（见下） |
 | v0.6.0 | 界面重做：扁平极简、森林绿、大开关居中（见 §10） |
 | v0.7.0 | 遥控入口（Assistant 联动，见 §11） |
+| v0.8.0 | 暴露风险审查后的加固：断网保护（见 §12）、指纹收紧、排除设备迁移、锁屏隐藏节点名等 |
 
 实测后对原规划的修正：
 
@@ -173,9 +174,37 @@ v0.5.1 修正：
 ```sh
 am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
   -a com.capsopasme.minereality.action.CONTROL --es cmd on|off|status -f 0x10000000
-# → Broadcast completed: result=<code>, data="{"state":"STARTED","node":"…","error":""}"
+# → Broadcast completed: result=<code>, data="{"state":"STARTED","node":"…","error":"","killSwitch":true}"
 ```
 
 - 只有 on / off / status，不做"切换"。on/off 等到真正连上/断开（最多 8 / 5 秒）才返回，结果就是真实状态。
 - 结果码：1 成功，2 没有节点，3 没有 VPN 授权，4 系统拒绝后台启动前台服务，5 失败（data.error 为原因），6 超时，7 未知命令。从 1 开始：旧版本没有接收者时 am 打印 result=0 且无 data。
 - 3 / 4 由调用方用 root 修复后重试一次：`appops set com.capsopasme.minereality ACTIVATE_VPN allow`（等同于用户在授权弹窗里点了确定）、`dumpsys deviceidle whitelist +com.capsopasme.minereality`（等同于"忽略电池优化"）。
+- off 同时解除断网保护（包括 VPN 意外退出后残留的规则）；data.killSwitch 为规则当前是否生效。
+
+## 12. 暴露面加固（v0.8.0）
+
+对照 NekoBox 常见暴露点的审查结论与处理：
+
+| 项 | 处理 |
+|---|---|
+| 本地 socks/http 入站、clash API | 从未开启；内核控制接口是私有目录里的 unix socket |
+| VPN 进程被杀后白名单应用直连 | 断网保护（root iptables，见下）+ `START_STICKY` 自动重连 |
+| uTLS 指纹 | 只允许四种主流浏览器指纹 |
+| 设备间迁移带走节点凭据 | `dataExtractionRules` 排除全部数据（`allowBackup=false` 挡不住 Android 12+ 的设备迁移） |
+| 节点用域名 | 节点列表提示：连接前经运营商 DNS 明文解析 |
+| 私人 DNS 严格模式 | 设置页提示：查询直接发给该解析器，不经过远端 DNS |
+| 复制日志 | 抹掉服务器/UUID/公钥/short id，剪贴内容标为敏感 |
+| 锁屏 | 通知 `VISIBILITY_SECRET`，磁贴锁屏时不显示节点名 |
+| 「打开并连接」入口 | 改为不导出的 activity-alias，其他应用无法让 VPN 连上 |
+| TUN 地址上的 system 栈监听端口 | 不改：换 gvisor 栈费电。本机任何应用都能连到该端口（可被扫描发现）；未知连接不会被转发，但上游 sing-tun 不关闭它们（句柄泄漏，属上游问题） |
+| 局域网 DNS 绕过劫持 | 不改：路由层排除无法按端口区分，且只影响硬编码路由器 DNS 的少数应用 |
+
+### 断网保护
+
+- 不用系统「屏蔽未使用 VPN 的连接」：它封锁 uid 0–99999 整段，放行名单只能按包名，VPN 连着时 root 进程与 adb shell 也断网。
+- 改用 iptables（`filter` 表，链 `mr_ks` / `mr_ks_b`，`OUTPUT` 首条跳转）：只匹配白名单应用 UID（全局模式为 10000–19999），放行 `lo`、`tun+`，「局域网不走代理」时放行私有地址，其余 `REJECT`。本应用 UID 永不拦截。
+- 写入：连上后（tun 已建立）与每次重载；用 `iptables-restore --noflush` 整表原子替换。
+- 移除：手动断开（界面、磁贴、通知、遥控、系统设置断开、被其他 VPN 接管）、关闭开关。意外退出与重连失败时保留，界面显示「断网保护中」并可一键解除。
+- 是否生效看 `files/killswitch` 标记（记录开机次数，重启后自动失效，与 iptables 规则一致）。
+- 开机到 VPN 连上之前不受保护。

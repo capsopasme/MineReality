@@ -91,7 +91,7 @@ object ConfigBuilder {
         val tls = JSONObject()
             .put("enabled", true)
             .put("server_name", node.sni)
-            .put("utls", JSONObject().put("enabled", true).put("fingerprint", node.fingerprint))
+            .put("utls", JSONObject().put("enabled", true).put("fingerprint", Node.normalizeFingerprint(node.fingerprint)))
             .put("reality", reality)
         return JSONObject()
             .put("type", "vless")

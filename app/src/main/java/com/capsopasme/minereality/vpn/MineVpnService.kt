@@ -93,13 +93,26 @@ class MineVpnService : VpnService() {
         lastStartId = startId
         // 每次 startForegroundService 都必须调用 startForeground，否则系统会判定超时并崩溃。
         val n = if (state == VpnState.STARTED) {
-            notification.build("已连接", nodeName, withStopAction = true)
+            connectedNotification()
         } else {
             notification.build("正在连接…", null, withStopAction = false)
         }
-        startForeground(ServiceNotification.ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+        try {
+            startForeground(ServiceNotification.ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+        } catch (e: Exception) {
+            // 进程被杀后由系统重建（START_STICKY，intent = null）时，若不在后台启动豁免内会被拒绝。
+            // 不能崩溃：放弃这次启动。断网保护的规则仍在，白名单应用保持断网，不会直连。
+            Log.w(TAG, "startForeground refused", e)
+            pendingStarts.decrementAndGet()
+            if (state == VpnState.STOPPED) {
+                setState(VpnState.STOPPED, "系统拒绝在后台启动 VPN，请手动重新连接")
+                stopSelfResult(startId)
+            }
+            return START_NOT_STICKY
+        }
         post { startInternal() }
-        return START_NOT_STICKY
+        // 连接期间进程被系统杀掉时自动重建并重连（intent = null）。手动断开会 stopSelf，不会被重建。
+        return START_STICKY
     }
 
     override fun onBind(intent: Intent): IBinder? {
@@ -163,9 +176,11 @@ class MineVpnService : VpnService() {
             server.startOrReloadService(buildConfig(node, profile.settings, fresh = true), overrides(profile.settings))
             nodeName = node.name
             registerIdleReceiver()
+            // tun 已建立，再写断网保护规则（先于 STARTED，界面收到状态时能读到规则是否生效）
+            syncKillSwitch(profile.settings)
             connectedAt = android.os.SystemClock.elapsedRealtime()
             setState(VpnState.STARTED, null)
-            notification.update(notification.build("已连接", nodeName, withStopAction = true))
+            notification.update(connectedNotification())
         } catch (e: Throwable) {
             Log.e(TAG, "start failed", e)
             fail(e.message ?: e.javaClass.simpleName)
@@ -180,7 +195,9 @@ class MineVpnService : VpnService() {
             val node = profile.selected ?: throw IllegalStateException("没有可用节点")
             server.startOrReloadService(buildConfig(node, profile.settings, fresh = false), overrides(profile.settings))
             nodeName = node.name
-            notification.update(notification.build("已连接", nodeName, withStopAction = true))
+            // 白名单、局域网开关或断网保护开关可能变了
+            syncKillSwitch(profile.settings)
+            notification.update(connectedNotification())
             setState(VpnState.STARTED, null)
         } catch (e: Throwable) {
             Log.e(TAG, "reload failed", e)
@@ -188,19 +205,30 @@ class MineVpnService : VpnService() {
         }
     }
 
+    /**
+     * 手动断开（界面、磁贴、通知、遥控、系统设置里断开或被其他 VPN 接管）：同时解除断网保护，
+     * 白名单应用恢复直连。意外退出（进程被杀、[fail]）不走这里，规则保留。
+     */
     private fun stopInternal(reason: String?) {
         if (state == VpnState.STOPPED) {
             // 重复的"关"：重新报告一次，让刚点击的磁贴立刻回到真实状态。
+            // VPN 意外退出后残留的断网保护也在这里解除。
+            liftKillSwitch()
             setState(VpnState.STOPPED, lastError)
             exitForeground()
             return
         }
         setState(VpnState.STOPPING, null)
         teardown()
+        liftKillSwitch()
         setState(VpnState.STOPPED, reason)
         exitForeground()
     }
 
+    /**
+     * 启动/重载失败：断网保护规则若已存在（例如进程被杀后的自动重连失败）就保留，
+     * 宁可白名单应用断网也不直连；界面会提示并提供「解除」。
+     */
     private fun fail(message: String) {
         teardown()
         setState(VpnState.STOPPED, message)
@@ -219,6 +247,40 @@ class MineVpnService : VpnService() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelfResult(id)
     }
+
+    // ---------------------------------------------------------------- 断网保护（控制线程）
+
+    /** 最近一次写规则失败的原因，显示在通知里。 */
+    @Volatile private var killSwitchError: String? = null
+
+    private fun syncKillSwitch(settings: Settings) {
+        killSwitchError = null
+        if (!settings.killSwitch) {
+            if (KillSwitch.isActive(this)) KillSwitch.remove(this)
+            return
+        }
+        val own = android.os.Process.myUid()
+        val uids = if (settings.allowedApps.isEmpty()) {
+            null
+        } else {
+            settings.allowedApps.mapNotNullTo(sortedSetOf<Int>()) { pkg ->
+                runCatching { packageManager.getPackageUid(pkg, 0) }.getOrNull()
+            }.apply { remove(own) }
+        }
+        val result = KillSwitch.apply(this, uids, own, settings.bypassLan)
+        if (!result.ok) killSwitchError = result.message ?: "断网保护未生效"
+    }
+
+    private fun liftKillSwitch() {
+        killSwitchError = null
+        if (KillSwitch.isActive(this)) KillSwitch.remove(this)
+    }
+
+    private fun connectedNotification() = notification.build(
+        "已连接",
+        killSwitchError?.let { "$nodeName · 断网保护未生效" } ?: nodeName,
+        withStopAction = true,
+    )
 
     private fun teardown() {
         unregisterIdleReceiver()
