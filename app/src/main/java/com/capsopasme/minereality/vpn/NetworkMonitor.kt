@@ -2,6 +2,7 @@ package com.capsopasme.minereality.vpn
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -16,7 +17,7 @@ import java.net.NetworkInterface
  *
  * - 用 registerBestMatchingNetworkCallback：只拿到"那一个"默认网络，而不是所有满足条件的网络；
  *   请求默认带 NOT_VPN，不会把自己的 TUN 当成默认网络。
- * - HyperOS 双通道加速等会频繁触发 onCapabilitiesChanged：只有接口名/索引真的变化才通知内核，
+ * - HyperOS 双通道加速等会频繁触发 onCapabilitiesChanged：只有网络/网卡/地址真的变化才通知内核，
  *   避免无谓地重置连接（重置连接本身会唤醒基带）。
  */
 class NetworkMonitor(context: Context) {
@@ -33,6 +34,8 @@ class NetworkMonitor(context: Context) {
     @Volatile private var listener: InterfaceUpdateListener? = null
     @Volatile private var lastName: String? = null
     @Volatile private var lastIndex = -2
+    @Volatile private var lastNetwork: Network? = null
+    @Volatile private var lastAddresses: Set<String> = emptySet()
     private var registered = false
 
     private val request = NetworkRequest.Builder()
@@ -47,6 +50,11 @@ class NetworkMonitor(context: Context) {
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (network == defaultNetwork) notifyListener(force = false)
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            // 同一网络上地址变化（例如移动数据重新分配 IP）：旧连接已失效，需要内核重置。
             if (network == defaultNetwork) notifyListener(force = false)
         }
 
@@ -73,6 +81,8 @@ class NetworkMonitor(context: Context) {
         listener = null
         lastName = null
         lastIndex = -2
+        lastNetwork = null
+        lastAddresses = emptySet()
     }
 
     fun quit() {
@@ -85,6 +95,8 @@ class NetworkMonitor(context: Context) {
         listener = newListener
         lastName = null
         lastIndex = -2
+        lastNetwork = null
+        lastAddresses = emptySet()
         if (newListener != null) notifyListener(force = true)
     }
 
@@ -95,18 +107,30 @@ class NetworkMonitor(context: Context) {
             if (force || lastIndex != -1) {
                 lastName = ""
                 lastIndex = -1
+                lastNetwork = null
+                lastAddresses = emptySet()
                 l.updateDefaultInterface("", -1, false, false)
             }
             return
         }
         // 新网络刚出现时 LinkProperties / 网卡索引可能还没就绪，短暂重试。
         repeat(10) {
-            val name = connectivity.getLinkProperties(network)?.interfaceName
+            val link = connectivity.getLinkProperties(network)
+            val name = link?.interfaceName
             val index = name?.let { runCatching { NetworkInterface.getByName(it)?.index }.getOrNull() }
-            if (name != null && index != null) {
-                if (force || name != lastName || index != lastIndex) {
+            if (link != null && name != null && index != null) {
+                // 只比较 IPv4：移动网络的 IPv6 临时地址会定期轮换，但不影响已有连接，不应触发重置。
+                val addresses = link.linkAddresses.map { it.address }
+                    .let { all -> all.filterIsInstance<java.net.Inet4Address>().ifEmpty { all } }
+                    .mapTo(HashSet()) { it.hostAddress.orEmpty() }
+                // 只有"真的换了网络"才通知：网络对象、网卡或地址变化。
+                // 换 Wi-Fi 热点时网卡名不变但网络对象变了，也必须通知。
+                val changed = network != lastNetwork || name != lastName || index != lastIndex || addresses != lastAddresses
+                if (force || changed) {
                     lastName = name
                     lastIndex = index
+                    lastNetwork = network
+                    lastAddresses = addresses
                     Log.i(TAG, "default interface: $name ($index)")
                     l.updateDefaultInterface(name, index, false, false)
                 }

@@ -216,8 +216,7 @@ class MineVpnService : VpnService() {
         val builder = Builder()
             .setSession("MineReality")
             .setMtu(options.mtu)
-            .setMetered(false)
-            .setBlocking(false)
+            // 不调用 setMetered(false)：默认跟随底层网络，走移动数据时应用能正确知道"按流量计费"。
 
         options.inet4Address.let { while (it.hasNext()) it.next().let { p -> builder.addAddress(p.address(), p.prefix()) } }
         options.inet6Address.let { while (it.hasNext()) it.next().let { p -> builder.addAddress(p.address(), p.prefix()) } }

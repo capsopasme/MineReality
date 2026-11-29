@@ -2,7 +2,6 @@ package com.capsopasme.minereality.ui
 
 import android.Manifest
 import android.content.BroadcastReceiver
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -23,9 +22,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -40,7 +36,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -55,7 +50,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.capsopasme.minereality.BuildConfig
@@ -63,9 +57,7 @@ import com.capsopasme.minereality.data.Node
 import com.capsopasme.minereality.data.Profile
 import com.capsopasme.minereality.data.Store
 import com.capsopasme.minereality.data.VlessLink
-import com.capsopasme.minereality.vpn.BoxFiles
 import com.capsopasme.minereality.vpn.VpnState
-import java.io.RandomAccessFile
 
 class MainActivity : ComponentActivity() {
 
@@ -107,10 +99,8 @@ class MainActivity : ComponentActivity() {
                     onDelete = ::delete,
                     onImport = ::importLinks,
                     readClipboard = ::readClipboard,
-                    onDebugLog = ::setDebugLog,
-                    readLog = ::readLog,
-                    copyText = ::copyText,
                     onOpenApps = { startActivity(Intent(this, AppsActivity::class.java)) },
+                    onOpenSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
                 )
             }
         }
@@ -211,29 +201,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setDebugLog(enabled: Boolean) {
-        profile = Store.update(this) { it.copy(settings = it.settings.copy(debugLog = enabled)) }
-        if (vpnState == VpnState.STARTED) client.reload()
-    }
-
-    /** 读取内核日志最后约 64 KB。 */
-    private fun readLog(): String {
-        val f = BoxFiles.logFile(this)
-        if (!f.exists()) return "（暂无日志）"
-        return RandomAccessFile(f, "r").use { raf ->
-            val len = raf.length()
-            val start = (len - 64 * 1024).coerceAtLeast(0)
-            raf.seek(start)
-            val bytes = ByteArray((len - start).toInt())
-            raf.readFully(bytes)
-            bytes.decodeToString().let { if (start > 0) it.substringAfter('\n') else it }
-        }.ifBlank { "（暂无日志）" }
-    }
-
-    private fun copyText(text: String) {
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("MineReality log", text))
-    }
-
     companion object {
         const val ACTION_CONNECT = "com.capsopasme.minereality.CONNECT"
     }
@@ -262,13 +229,10 @@ private fun MainScreen(
     onDelete: (Node) -> Unit,
     onImport: (String) -> String?,
     readClipboard: () -> String,
-    onDebugLog: (Boolean) -> Unit,
-    readLog: () -> String,
-    copyText: (String) -> Unit,
     onOpenApps: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     var showImport by remember { mutableStateOf(false) }
-    var showLog by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<Node?>(null) }
 
     Scaffold(topBar = { TopAppBar(title = { Text("MineReality") }) }) { padding ->
@@ -292,6 +256,21 @@ private fun MainScreen(
                         )
                     }
                     Text("选择", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                }
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSettings).padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("设置", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "连接选项、后台保活、诊断日志",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("打开", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 }
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
             }
@@ -324,23 +303,6 @@ private fun MainScreen(
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
             }
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("详细日志", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "仅排查问题时打开，会增加耗电",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    TextButton(onClick = { showLog = true }) { Text("查看") }
-                    Switch(checked = profile.settings.debugLog, onCheckedChange = onDebugLog)
-                }
-            }
-            item {
                 Text(
                     "MineReality ${BuildConfig.VERSION_NAME} · sing-box ${BuildConfig.SING_BOX_VERSION}",
                     style = MaterialTheme.typography.labelSmall,
@@ -356,30 +318,6 @@ private fun MainScreen(
             onDismiss = { showImport = false },
             onImport = onImport,
             readClipboard = readClipboard,
-        )
-    }
-
-    if (showLog) {
-        var content by remember { mutableStateOf(readLog()) }
-        AlertDialog(
-            onDismissRequest = { showLog = false },
-            title = { Text("内核日志") },
-            text = {
-                Text(
-                    content,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState(Int.MAX_VALUE)),
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { copyText(content) }) { Text("复制") }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = { content = readLog() }) { Text("刷新") }
-                    TextButton(onClick = { showLog = false }) { Text("关闭") }
-                }
-            },
         )
     }
 
