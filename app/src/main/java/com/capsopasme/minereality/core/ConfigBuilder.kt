@@ -40,7 +40,7 @@ object ConfigBuilder {
             .put("log", log)
             .put("dns", dns(settings))
             .put("inbounds", JSONArray().put(tun(settings)))
-            .put("outbounds", JSONArray().put(vless(node)))
+            .put("outbounds", JSONArray().put(vless(node, settings)))
             .put("route", route(settings))
             .put(
                 "experimental",
@@ -85,7 +85,7 @@ object ConfigBuilder {
         return tun
     }
 
-    private fun vless(node: Node): JSONObject {
+    private fun vless(node: Node, settings: Settings): JSONObject {
         val reality = JSONObject().put("enabled", true).put("public_key", node.publicKey)
         if (node.shortId.isNotEmpty()) reality.put("short_id", node.shortId)
         val tls = JSONObject()
@@ -103,6 +103,7 @@ object ConfigBuilder {
             .put("packet_encoding", "xudp")
             .put("tls", tls)
             .put("domain_resolver", "local")
+            .put("tcp_keep_alive", "${settings.keepAliveMinutes}m")
     }
 
     private fun route(settings: Settings): JSONObject {

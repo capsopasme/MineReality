@@ -18,6 +18,11 @@ data class Settings(
     val bypassLan: Boolean = true,
     /** 详细日志（debug 级别），仅排查问题时打开。 */
     val debugLog: Boolean = false,
+    /**
+     * 到节点的 TCP 连接空闲多久后开始发保活探测（分钟）。上游默认 5。
+     * 调大可减少空闲长连接对基带的唤醒；应用自己的心跳不受影响。
+     */
+    val keepAliveMinutes: Int = 5,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("allowedApps", JSONArray(allowedApps.sorted()))
@@ -25,6 +30,7 @@ data class Settings(
         .put("blockQuic", blockQuic)
         .put("bypassLan", bypassLan)
         .put("debugLog", debugLog)
+        .put("keepAliveMinutes", keepAliveMinutes)
 
     companion object {
         fun fromJson(o: JSONObject?): Settings {
@@ -36,6 +42,7 @@ data class Settings(
                 blockQuic = o.optBoolean("blockQuic", true),
                 bypassLan = o.optBoolean("bypassLan", true),
                 debugLog = o.optBoolean("debugLog", false),
+                keepAliveMinutes = o.optInt("keepAliveMinutes", 5).coerceIn(1, 60),
             )
         }
     }

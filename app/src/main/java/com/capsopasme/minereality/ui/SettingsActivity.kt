@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -168,6 +169,25 @@ class SettingsActivity : ComponentActivity() {
                     "私有地址在系统路由层排除，投屏、局域网传输不受影响",
                     settings.bypassLan,
                 ) { v -> update { it.copy(bypassLan = v) } }
+                Column(Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
+                    Text("TCP 保活", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "到节点的连接空闲多久后开始探测。调大可减少锁屏时的基带唤醒；" +
+                            "若锁屏后推送变慢或长连接断开，再调回 5 分钟",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row {
+                        listOf(5, 10, 15, 30).forEach { m ->
+                            FilterChip(
+                                selected = settings.keepAliveMinutes == m,
+                                onClick = { update { it.copy(keepAliveMinutes = m) } },
+                                label = { Text("$m 分钟") },
+                                modifier = Modifier.padding(end = 8.dp),
+                            )
+                        }
+                    }
+                }
                 strictPrivateDns?.let { server ->
                     Hint("检测到私人 DNS 为严格模式（$server）。仍可正常使用，但建议在系统设置中改为「自动」或关闭，以免多一层加密开销。")
                 }
