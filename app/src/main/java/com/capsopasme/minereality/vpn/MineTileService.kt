@@ -35,9 +35,13 @@ import com.capsopasme.minereality.ui.MainActivity
 class MineTileService : TileService() {
 
     private val main = Handler(Looper.getMainLooper())
-    private val listener = Runnable { refresh() }
+    private val listener = Runnable {
+        killSwitchActive = KillSwitch.isActive(this)
+        refresh()
+    }
     private val pendingExpired = Runnable { refresh() }
     private var hasNode = true
+    private var killSwitchActive = false
 
     override fun onTileAdded() {
         super.onTileAdded()
@@ -47,6 +51,7 @@ class MineTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         hasNode = Store.load(this).selected != null
+        killSwitchActive = KillSwitch.isActive(this)
         VpnStatus.addListener(listener)
         refresh()
     }
@@ -123,10 +128,15 @@ class MineTileService : TileService() {
         val state = shownState()
         tile.state = if (state == VpnState.STARTED || state == VpnState.STARTING) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         val sub = when (state) {
-            VpnState.STARTED -> VpnStatus.nodeName.ifEmpty { "已连接" }
+            // 锁屏时控制中心也能下拉，不显示节点名
+            VpnState.STARTED -> VpnStatus.nodeName.takeUnless { isLocked }?.ifEmpty { null } ?: "已连接"
             VpnState.STARTING -> "连接中…"
             VpnState.STOPPING -> "断开中…"
-            else -> if (hasNode) "未连接" else "未导入节点"
+            else -> when {
+                !hasNode -> "未导入节点"
+                killSwitchActive -> "断网保护中"
+                else -> "未连接"
+            }
         }
         tile.subtitle = sub
         tile.stateDescription = sub
@@ -160,7 +170,9 @@ class MineTileService : TileService() {
     }.getOrDefault(true) // 查不到时不推翻服务报告的状态
 
     private fun openApp(connect: Boolean) {
-        val intent = Intent(this, MainActivity::class.java)
+        // 「打开并连接」走不导出的别名：其他应用无法借 MainActivity 让 VPN 连上
+        val intent = Intent()
+            .setClassName(this, if (connect) MainActivity.CONNECT_ALIAS else MainActivity::class.java.name)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .apply { if (connect) action = MainActivity.ACTION_CONNECT }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

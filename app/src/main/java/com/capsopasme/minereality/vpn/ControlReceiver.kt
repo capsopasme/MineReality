@@ -18,7 +18,8 @@ import org.json.JSONObject
  *   Assistant 就是以 root 发送的，所以两个应用不需要同一个签名。
  * - 命令只有 `on` / `off` / `status`，不提供"切换"：重复发送不会互相抵消。
  * - 结果写回有序广播，并等到真正连上 / 断开（或超时）才返回，`am broadcast` 会同步打印：
- *   `Broadcast completed: result=<code>, data="<json>"`，json 为 {"state","node","error"}。
+ *   `Broadcast completed: result=<code>, data="<json>"`，json 为 {"state","node","error","killSwitch"}。
+ * - `off` 同时解除断网保护（包括 VPN 意外退出后残留的规则）。
  *
  * 与 VPN 服务同在 `:vpn` 进程，直接读写同一份 [VpnStatus]，零轮询。
  */
@@ -28,7 +29,7 @@ class ControlReceiver : BroadcastReceiver() {
         if (intent.action != ACTION_CONTROL) return
         val app = context.applicationContext
         val pending = goAsync()
-        val call = Call(pending)
+        val call = Call(app, pending)
         when (intent.getStringExtra(EXTRA_CMD)?.trim()?.lowercase()) {
             "status" -> call.finish(RESULT_OK)
             "on" -> turnOn(app, call)
@@ -70,7 +71,16 @@ class ControlReceiver : BroadcastReceiver() {
     }
 
     private fun turnOff(app: Context, call: Call) {
-        if (VpnStatus.state == VpnState.STOPPED) return call.finish(RESULT_OK)
+        if (VpnStatus.state == VpnState.STOPPED) {
+            if (!KillSwitch.isActive(app)) return call.finish(RESULT_OK)
+            // VPN 意外退出后残留的断网保护：服务没在运行，不能从后台启动它，这里直接解除。
+            val main = Handler(Looper.getMainLooper())
+            Thread({
+                val r = KillSwitch.remove(app)
+                main.post { if (r.ok) call.finish(RESULT_OK) else call.finish(RESULT_FAILED, r.message) }
+            }, "killswitch-lift").start()
+            return
+        }
         try {
             app.startService(Intent(app, MineVpnService::class.java).setAction(VpnState.ACTION_STOP))
         } catch (e: Exception) {
@@ -81,7 +91,7 @@ class ControlReceiver : BroadcastReceiver() {
     }
 
     /** 一次遥控调用：保证只结束一次。只在主线程使用。 */
-    private class Call(private val pending: PendingResult) {
+    private class Call(private val app: Context, private val pending: PendingResult) {
         private val main = Handler(Looper.getMainLooper())
         private var done = false
         private var listener: Runnable? = null
@@ -109,6 +119,7 @@ class ControlReceiver : BroadcastReceiver() {
                 .put("state", stateName(VpnStatus.state))
                 .put("node", VpnStatus.nodeName)
                 .put("error", error ?: VpnStatus.error.orEmpty())
+                .put("killSwitch", KillSwitch.isActive(app))
             pending.setResult(resultCode, data.toString(), null)
             pending.finish()
         }

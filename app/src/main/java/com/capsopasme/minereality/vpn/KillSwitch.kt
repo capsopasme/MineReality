@@ -1,0 +1,182 @@
+package com.capsopasme.minereality.vpn
+
+import android.content.Context
+import android.provider.Settings
+import android.util.Log
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+/**
+ * 断网保护（需要 root）：用 iptables 拦下白名单应用「不经过 tun」的出站流量。
+ *
+ * VPN 正常时白名单应用的流量都走 tun，规则不会命中；`:vpn` 进程被杀、tun 消失后，
+ * 这些应用的流量会落到物理网卡上，被规则当场拒绝，而不是用真实 IP 直连。
+ * 规则在内核里，进程死了也还在，直到：手动断开、关闭本功能，或重启手机。
+ *
+ * 为什么不用系统的「屏蔽未使用 VPN 的连接」：它封锁 uid 0–99999 整段，放行名单只能按包名，
+ * VPN 连着时 root 进程（模块脚本）和 adb shell 也会断网。
+ *
+ * - 只匹配白名单应用的 UID；其他应用、root、系统进程的数据包只多走几条 uid 比较规则。
+ * - 本应用自身不拦：内核到节点的连接经 protect() 走物理网卡。
+ * - 「局域网不走代理」打开时放行私有地址（这部分路由本来就不走 tun）。
+ * - 用 iptables-restore 整表提交，规则替换是原子的。
+ *
+ * 所有方法都会阻塞（启动 su），不要在主线程调用。
+ */
+object KillSwitch {
+    private const val TAG = "KillSwitch"
+    private const val CHAIN = "mr_ks"
+    private const val BLOCK = "mr_ks_b"
+    private const val MARKER = "killswitch"
+    private const val TIMEOUT_S = 10L
+
+    private val LAN4 = listOf(
+        "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+        "224.0.0.0/4", "255.255.255.255/32",
+    )
+    private val LAN6 = listOf("fc00::/7", "fe80::/10", "ff00::/8")
+
+    /** 普通应用 UID 范围（主用户）。全局模式下保护整个范围。 */
+    private const val APP_UID_RANGE = "10000-19999"
+
+    class Result(val ok: Boolean, val message: String? = null)
+
+    /** 是否已检测到 root。 */
+    fun checkRoot(): Result {
+        val (code, out) = su("id -u")
+        return if (code == 0 && out.trim().lines().lastOrNull()?.trim() == "0") {
+            Result(true)
+        } else {
+            Result(false, rootError(code, out))
+        }
+    }
+
+    /**
+     * 写入（或替换）规则。
+     * @param uids 要保护的应用 UID；null 表示全局模式（保护所有普通应用）。
+     * @param ownUid 本应用 UID，永不拦截。
+     */
+    fun apply(context: Context, uids: Set<Int>?, ownUid: Int, bypassLan: Boolean): Result {
+        val script = buildString {
+            appendLine("iptables-restore -w --noflush <<'MR_EOF4' || exit 3")
+            append(table(uids, ownUid, if (bypassLan) LAN4 else emptyList()))
+            appendLine("MR_EOF4")
+            appendLine("ip6tables-restore -w --noflush <<'MR_EOF6' || exit 3")
+            append(table(uids, ownUid, if (bypassLan) LAN6 else emptyList()))
+            appendLine("MR_EOF6")
+            // 跳转放在 OUTPUT 最前面且只有一条：先删光旧的再插入
+            appendLine("for T in iptables ip6tables; do")
+            appendLine("  while \$T -w -D OUTPUT -j $CHAIN 2>/dev/null; do :; done")
+            appendLine("  \$T -w -I OUTPUT 1 -j $CHAIN || exit 4")
+            appendLine("done")
+            appendLine("exit 0")
+        }
+        val (code, out) = su(script)
+        if (code != 0) {
+            Log.w(TAG, "apply failed ($code): $out")
+            // 半成品规则不留下（例如 IPv4 成功、IPv6 失败）
+            su(REMOVE_SCRIPT)
+            marker(context).delete()
+            return Result(false, if (code == 3 || code == 4) "写入 iptables 规则失败" else rootError(code, out))
+        }
+        writeMarker(context)
+        Log.i(TAG, "applied: ${uids?.size ?: "all"} uids, lan=$bypassLan")
+        return Result(true)
+    }
+
+    /** 移除全部规则。没有规则时也安全。 */
+    fun remove(context: Context): Result {
+        val (code, out) = su(REMOVE_SCRIPT)
+        if (code != 0) {
+            Log.w(TAG, "remove failed ($code): $out")
+            return Result(false, rootError(code, out))
+        }
+        marker(context).delete()
+        Log.i(TAG, "removed")
+        return Result(true)
+    }
+
+    /**
+     * 规则当前是否生效（按标记文件判断，不启动 su，可在主线程调用）。
+     * iptables 规则重启后消失，标记里记着写入时的开机次数，重启后自动失效。
+     */
+    fun isActive(context: Context): Boolean {
+        val f = marker(context)
+        if (!f.exists()) return false
+        val saved = runCatching { f.readText().trim().toInt() }.getOrNull()
+        if (saved != null && saved == bootCount(context)) return true
+        f.delete()
+        return false
+    }
+
+    // ---------------------------------------------------------------- 内部
+
+    private fun table(uids: Set<Int>?, ownUid: Int, lan: List<String>) = buildString {
+        appendLine("*filter")
+        // --noflush 下声明已存在的自定义链会先清空它，整张表在 COMMIT 时一次替换
+        appendLine(":$CHAIN - [0:0]")
+        appendLine(":$BLOCK - [0:0]")
+        appendLine("-A $CHAIN -m owner --uid-owner $ownUid -j RETURN")
+        if (uids == null) {
+            appendLine("-A $CHAIN -m owner --uid-owner $APP_UID_RANGE -j $BLOCK")
+        } else {
+            for (uid in uids.sorted()) appendLine("-A $CHAIN -m owner --uid-owner $uid -j $BLOCK")
+        }
+        appendLine("-A $BLOCK -o lo -j RETURN")
+        appendLine("-A $BLOCK -o tun+ -j RETURN")
+        for (dst in lan) appendLine("-A $BLOCK -d $dst -j RETURN")
+        appendLine("-A $BLOCK -j REJECT")
+        appendLine("COMMIT")
+    }
+
+    private val REMOVE_SCRIPT = """
+        for T in iptables ip6tables; do
+          while ${'$'}T -w -D OUTPUT -j $CHAIN 2>/dev/null; do :; done
+          ${'$'}T -w -F $CHAIN 2>/dev/null
+          ${'$'}T -w -F $BLOCK 2>/dev/null
+          ${'$'}T -w -X $CHAIN 2>/dev/null
+          ${'$'}T -w -X $BLOCK 2>/dev/null
+        done
+        exit 0
+    """.trimIndent()
+
+    private fun rootError(code: Int, out: String): String = when {
+        code == CODE_NO_SU -> "没有 root：请在 KernelSU 管理器中授权 MineReality"
+        code == CODE_TIMEOUT -> "root 命令超时"
+        out.contains("denied", ignoreCase = true) || out.contains("not allowed", ignoreCase = true) ->
+            "root 被拒绝：请在 KernelSU 管理器中授权 MineReality"
+        else -> "root 命令失败（$code）"
+    }
+
+    /** 以 root 执行脚本（经 stdin 传入，不出现在进程参数里）。返回退出码和合并后的输出。 */
+    private fun su(script: String): Pair<Int, String> {
+        val process = try {
+            ProcessBuilder("su").redirectErrorStream(true).start()
+        } catch (e: Exception) {
+            return CODE_NO_SU to (e.message ?: "")
+        }
+        return try {
+            process.outputStream.use { it.write((script + "\n").toByteArray()) }
+            if (!process.waitFor(TIMEOUT_S, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                return CODE_TIMEOUT to ""
+            }
+            process.exitValue() to process.inputStream.readBytes().decodeToString()
+        } catch (e: Exception) {
+            process.destroyForcibly()
+            CODE_NO_SU to (e.message ?: "")
+        }
+    }
+
+    private fun marker(context: Context) = File(context.filesDir, MARKER)
+
+    private fun writeMarker(context: Context) {
+        runCatching { marker(context).writeText(bootCount(context).toString()) }
+    }
+
+    private fun bootCount(context: Context): Int =
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+
+    private const val CODE_NO_SU = -1
+    private const val CODE_TIMEOUT = -2
+}

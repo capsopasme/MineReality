@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import com.capsopasme.minereality.BuildConfig
 import com.capsopasme.minereality.data.Profile
 import com.capsopasme.minereality.data.Store
+import com.capsopasme.minereality.vpn.KillSwitch
 import com.capsopasme.minereality.vpn.VpnState
 import kotlinx.coroutines.delay
 
@@ -81,6 +82,9 @@ class MainActivity : ComponentActivity() {
     private var localError by mutableStateOf<String?>(null)
     private var profile by mutableStateOf(Profile())
     private var onScreen by mutableStateOf(false)
+    /** 断网保护规则当前是否在内核里生效。 */
+    private var killSwitchActive by mutableStateOf(false)
+    private var lifting by mutableStateOf(false)
 
     private lateinit var client: VpnClient
 
@@ -101,6 +105,7 @@ class MainActivity : ComponentActivity() {
         client = VpnClient(applicationContext) { s ->
             snapshot = s
             if (s.state != VpnState.STOPPED) localError = null
+            killSwitchActive = KillSwitch.isActive(this)
         }
         profile = Store.load(this)
         handleIntent(intent)
@@ -111,6 +116,9 @@ class MainActivity : ComponentActivity() {
                     error = localError ?: snapshot.error.takeIf { snapshot.state == VpnState.STOPPED },
                     profile = profile,
                     visible = onScreen,
+                    killSwitchActive = killSwitchActive,
+                    lifting = lifting,
+                    onLiftKillSwitch = ::liftKillSwitch,
                     onToggle = ::toggle,
                     onOpenNodes = { startActivity(Intent(this, NodesActivity::class.java)) },
                     onOpenApps = { startActivity(Intent(this, AppsActivity::class.java)) },
@@ -124,6 +132,7 @@ class MainActivity : ComponentActivity() {
     private val stoppedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             snapshot = VpnSnapshot(VpnState.STOPPED, intent.getStringExtra(VpnState.EXTRA_ERROR), snapshot.node, 0L)
+            killSwitchActive = KillSwitch.isActive(this@MainActivity)
         }
     }
 
@@ -132,9 +141,16 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    /** 磁贴在没有授权/没有节点时打开本页并带上 ACTION_CONNECT。 */
+    /**
+     * 磁贴在没有授权/没有节点时经不导出的别名 [CONNECT_ALIAS] 打开本页并带上 ACTION_CONNECT。
+     * 本页是导出的（桌面入口），其他应用也能带上同样的 action 直接打开它，所以只认别名。
+     */
     private fun handleIntent(intent: Intent?) {
         if (intent?.action != ACTION_CONNECT) return
+        if (intent.component?.className != CONNECT_ALIAS) {
+            intent.action = null
+            return
+        }
         intent.action = null
         profile = Store.load(this)
         if (snapshot.state != VpnState.STOPPED) return
@@ -149,6 +165,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         onScreen = true
         profile = Store.load(this)
+        killSwitchActive = KillSwitch.isActive(this)
         registerReceiver(stoppedReceiver, IntentFilter(VpnState.ACTION_STOPPED), RECEIVER_NOT_EXPORTED)
         client.bind()
     }
@@ -201,8 +218,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** VPN 意外退出后残留的断网保护：手动解除，白名单应用恢复直连。 */
+    private fun liftKillSwitch() {
+        if (lifting) return
+        lifting = true
+        Thread({
+            val r = KillSwitch.remove(applicationContext)
+            runOnUiThread {
+                lifting = false
+                killSwitchActive = KillSwitch.isActive(this)
+                if (!r.ok) localError = r.message
+            }
+        }, "killswitch-lift").start()
+    }
+
     companion object {
         const val ACTION_CONNECT = "com.capsopasme.minereality.CONNECT"
+        /** manifest 里不导出的 activity-alias，指向本页。 */
+        const val CONNECT_ALIAS = "com.capsopasme.minereality.ui.ConnectFromTile"
     }
 }
 
@@ -214,6 +247,9 @@ private fun MainScreen(
     error: String?,
     profile: Profile,
     visible: Boolean,
+    killSwitchActive: Boolean,
+    lifting: Boolean,
+    onLiftKillSwitch: () -> Unit,
     onToggle: () -> Unit,
     onOpenNodes: () -> Unit,
     onOpenApps: () -> Unit,
@@ -290,8 +326,23 @@ private fun MainScreen(
         )
         // 错误占位固定高度，出现/消失时界面不跳动
         Box(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 32.dp, vertical = 6.dp), contentAlignment = Alignment.TopCenter) {
-            if (!error.isNullOrBlank()) {
-                Text(error, style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            when {
+                // VPN 已停但规则还在：白名单应用此刻没有网络，必须让用户知道并能解除
+                state == VpnState.STOPPED && killSwitchActive -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "断网保护中：白名单应用已断网",
+                        style = Type.caption,
+                        color = p.danger,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    TextAction(if (lifting) "解除中…" else "解除", enabled = !lifting, color = p.accent, onClick = onLiftKillSwitch)
+                }
+                !error.isNullOrBlank() ->
+                    Text(error, style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                state == VpnState.STARTED && profile.settings.killSwitch && !killSwitchActive ->
+                    Text("断网保护未生效：检查 KernelSU 是否授予 root", style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2)
             }
         }
 

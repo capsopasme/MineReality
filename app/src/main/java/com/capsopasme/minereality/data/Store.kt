@@ -23,6 +23,11 @@ data class Settings(
      * 调大可减少空闲长连接对基带的唤醒；应用自己的心跳不受影响。
      */
     val keepAliveMinutes: Int = 5,
+    /**
+     * 断网保护（需要 root）：VPN 意外断开时白名单应用断网而不是直连；手动断开时解除。
+     * 见 [com.capsopasme.minereality.vpn.KillSwitch]。
+     */
+    val killSwitch: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("allowedApps", JSONArray(allowedApps.sorted()))
@@ -31,6 +36,7 @@ data class Settings(
         .put("bypassLan", bypassLan)
         .put("debugLog", debugLog)
         .put("keepAliveMinutes", keepAliveMinutes)
+        .put("killSwitch", killSwitch)
 
     companion object {
         fun fromJson(o: JSONObject?): Settings {
@@ -43,6 +49,7 @@ data class Settings(
                 bypassLan = o.optBoolean("bypassLan", true),
                 debugLog = o.optBoolean("debugLog", false),
                 keepAliveMinutes = o.optInt("keepAliveMinutes", 5).coerceIn(1, 60),
+                killSwitch = o.optBoolean("killSwitch", false),
             )
         }
     }

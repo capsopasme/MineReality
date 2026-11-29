@@ -20,6 +20,8 @@ class ServiceNotification(private val service: Service) {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, "VPN 状态", NotificationManager.IMPORTANCE_MIN).apply {
                 setShowBadge(false)
+                // 锁屏不显示（渠道设置只在首次创建时生效，所以下面每条通知也单独设置）
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
             },
         )
     }
@@ -38,6 +40,7 @@ class ServiceNotification(private val service: Service) {
             .setShowWhen(false)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_SECRET)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         if (text != null) builder.setContentText(text)
         if (withStopAction) {

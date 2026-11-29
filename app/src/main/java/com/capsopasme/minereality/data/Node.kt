@@ -21,6 +21,10 @@ data class Node(
     val address: String
         get() = if (server.contains(':')) "[$server]:$port" else "$server:$port"
 
+    /** 服务器写的是域名：连接前要经底层网络的 DNS（运营商）明文解析，会暴露这个域名。 */
+    val usesDomain: Boolean
+        get() = !isIpLiteral(server)
+
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("name", name)
@@ -36,12 +40,21 @@ data class Node(
         const val FLOW = "xtls-rprx-vision"
         const val DEFAULT_FINGERPRINT = "chrome"
 
-        /** sing-box 1.14 支持的 uTLS 指纹。 */
-        val FINGERPRINTS = setOf(
-            "chrome", "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle",
-            "chrome_pq", "chrome_pq_psk", "firefox", "edge", "safari", "360", "qq",
-            "ios", "android", "random", "randomized",
-        )
+        /**
+         * 只用主流桌面浏览器的指纹。sing-box 支持的其余选项都更显眼：
+         * `randomized` 每次生成一个不属于任何真实浏览器的独特指纹，`random` 每次启动换一个，
+         * `360` / `qq` / `android`（OkHttp）/ `ios` 在境外流量里罕见；`chrome_*` 变体内核里本来就等同 chrome。
+         */
+        val FINGERPRINTS = setOf("chrome", "firefox", "safari", "edge")
+
+        /** 不在 [FINGERPRINTS] 里的一律回落到 chrome（包括旧版本导入时保存的值）。 */
+        fun normalizeFingerprint(fp: String?): String =
+            fp.orEmpty().trim().lowercase().takeIf { it in FINGERPRINTS } ?: DEFAULT_FINGERPRINT
+
+        private val IPV4 = Regex("""^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$""")
+
+        /** 是否为 IP 字面量（IPv6 含冒号）。 */
+        fun isIpLiteral(host: String): Boolean = host.contains(':') || IPV4.matches(host)
 
         fun fromJson(o: JSONObject) = Node(
             id = o.getString("id"),
@@ -52,7 +65,7 @@ data class Node(
             sni = o.getString("sni"),
             publicKey = o.getString("pbk"),
             shortId = o.optString("sid"),
-            fingerprint = o.optString("fp", DEFAULT_FINGERPRINT),
+            fingerprint = normalizeFingerprint(o.optString("fp", DEFAULT_FINGERPRINT)),
         )
     }
 }

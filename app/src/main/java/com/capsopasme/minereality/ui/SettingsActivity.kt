@@ -2,12 +2,14 @@ package com.capsopasme.minereality.ui
 
 import android.annotation.SuppressLint
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.Settings as SystemSettings
 import androidx.activity.ComponentActivity
@@ -31,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import com.capsopasme.minereality.data.Settings
 import com.capsopasme.minereality.data.Store
 import com.capsopasme.minereality.vpn.BoxFiles
+import com.capsopasme.minereality.vpn.KillSwitch
 import java.io.RandomAccessFile
 
 /**
@@ -42,6 +45,8 @@ class SettingsActivity : ComponentActivity() {
     private var initial = Settings()
     private var ignoringBattery by mutableStateOf(false)
     private var strictPrivateDns by mutableStateOf<String?>(null)
+    private var killSwitchBusy by mutableStateOf(false)
+    private var killSwitchMessage by mutableStateOf<String?>(null)
     private lateinit var client: VpnClient
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -82,12 +87,35 @@ class SettingsActivity : ComponentActivity() {
         settings = Store.update(this) { it.copy(settings = transform(it.settings)) }.settings
     }
 
-    /** 严格模式的私人 DNS 会以 DoT 形式走代理，看不到域名，返回服务器名用于提示。 */
+    /**
+     * 严格模式的私人 DNS：白名单应用的查询由系统以 DoT 直接发给该服务器（经隧道），
+     * 不经过本应用的远端 DNS。返回服务器名用于提示。
+     */
     private fun detectStrictPrivateDns(): String? {
         val cm = getSystemService(ConnectivityManager::class.java)
         @Suppress("DEPRECATION")
         val networks = cm.allNetworks
         return networks.firstNotNullOfOrNull { cm.getLinkProperties(it)?.privateDnsServerName }
+    }
+
+    /** 打开前先确认有 root；关闭时立即移除规则（VPN 没在运行时也可能有残留规则）。 */
+    private fun setKillSwitch(on: Boolean) {
+        if (killSwitchBusy) return
+        killSwitchBusy = true
+        killSwitchMessage = null
+        Thread({
+            val r = if (on) KillSwitch.checkRoot() else KillSwitch.remove(applicationContext)
+            runOnUiThread {
+                killSwitchBusy = false
+                if (on && !r.ok) {
+                    killSwitchMessage = r.message
+                } else {
+                    // 连接中时离开本页会重载，按新设置写入或移除规则
+                    update { it.copy(killSwitch = on) }
+                    if (!r.ok) killSwitchMessage = r.message
+                }
+            }
+        }, "killswitch-toggle").start()
     }
 
     private fun requestIgnoreBattery() {
@@ -129,8 +157,28 @@ class SettingsActivity : ComponentActivity() {
         }.ifBlank { "（暂无日志）" }
     }
 
+    /**
+     * 复制出去的日志会进入输入法和系统的剪贴板历史，甚至被同步到其他设备：
+     * 抹掉节点的服务器地址、UUID、公钥和 short id，并把剪贴内容标为敏感（不显示预览、不进历史）。
+     */
     private fun copyText(text: String) {
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("MineReality log", text))
+        val clip = ClipData.newPlainText("MineReality log", redact(text))
+        clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+    }
+
+    private fun redact(text: String): String {
+        val secrets = buildList {
+            for (n in Store.load(this@SettingsActivity).nodes) {
+                add(n.uuid to "<uuid>")
+                add(n.publicKey to "<pbk>")
+                add(n.server to "<server>")
+                if (n.shortId.length >= 4) add(n.shortId to "<sid>")
+            }
+        }.filter { it.first.isNotBlank() }.sortedByDescending { it.first.length }
+        var out = text
+        for ((value, mask) in secrets) out = out.replace(value, mask, ignoreCase = true)
+        return out
     }
 
     @Composable
@@ -166,8 +214,23 @@ class SettingsActivity : ComponentActivity() {
                 ) { v -> update { it.copy(ipv6 = v) } }
                 Hairline(inset = 0.dp)
                 strictPrivateDns?.let { server ->
-                    Note("私人 DNS 为严格模式（$server）。可以正常使用，但建议在系统设置里改为「自动」或关闭，省一层加密。")
+                    Note(
+                        "私人 DNS 为严格模式（$server）：白名单应用的域名查询会经隧道直接发给它，不经过本应用的远端 DNS。" +
+                            "如果这是国内解析器，建议在系统设置里改为「自动」或关闭。",
+                        warn = true,
+                    )
                 }
+
+                SectionLabel("断网保护")
+                Hairline(inset = 0.dp)
+                SwitchRow(
+                    "断网保护（需要 root）",
+                    if (killSwitchBusy) "正在检查 root…" else "VPN 意外断开时白名单应用断网，不会用真实 IP 直连；手动断开时自动解除",
+                    settings.killSwitch,
+                ) { v -> setKillSwitch(v) }
+                Hairline(inset = 0.dp)
+                killSwitchMessage?.let { Note(it, warn = true) }
+                Note("建议同时打开下方「始终开启的 VPN」，进程被结束后由系统立即重连。开机到连上之前的几秒不受保护。")
 
                 SectionLabel("TCP 保活间隔")
                 Segmented(listOf(5, 10, 15, 30), settings.keepAliveMinutes, { "$it 分钟" }) { m ->
@@ -190,7 +253,7 @@ class SettingsActivity : ComponentActivity() {
                 Hairline()
                 DetailRow(
                     "始终开启的 VPN",
-                    "开机自动连接，进程意外退出后由系统拉起。不要同时给其他 VPN 开启",
+                    "开机自动连接，进程意外退出后由系统拉起。不要勾选「屏蔽未使用 VPN 的连接」（会让白名单外的应用和 root 模块断网），也不要同时给其他 VPN 开启",
                     onClick = { launch(Intent(SystemSettings.ACTION_VPN_SETTINGS), Intent(SystemSettings.ACTION_WIRELESS_SETTINGS)) },
                 )
                 Hairline(inset = 0.dp)
@@ -229,11 +292,11 @@ class SettingsActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Note(text: String) {
+    private fun Note(text: String, warn: Boolean = false) {
         Text(
             text,
             style = Type.footnote,
-            color = LocalPalette.current.text2,
+            color = if (warn) LocalPalette.current.danger else LocalPalette.current.text2,
             modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp),
         )
     }
