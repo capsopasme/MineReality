@@ -1,16 +1,11 @@
 package com.capsopasme.minereality.vpn
 
 import android.app.PendingIntent
-import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.Process
 import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
@@ -31,6 +26,8 @@ import com.capsopasme.minereality.ui.MainActivity
  *
  * 点击发明确的"开"或"关"，不发"切换"。点击后先显示"连接中/断开中"，
  * 服务给出任何新状态或 [PENDING_TIMEOUT_MS] 后就回到服务报告的真实状态，不会卡住。
+ *
+ * 锁屏时：连接直接执行；断开要先解锁（防止误触或他人关掉 VPN、解除断网保护）。
  */
 class MineTileService : TileService() {
 
@@ -45,15 +42,26 @@ class MineTileService : TileService() {
 
     override fun onTileAdded() {
         super.onTileAdded()
+        loadLocalState()
         refresh()
     }
 
     override fun onStartListening() {
         super.onStartListening()
-        hasNode = Store.load(this).selected != null
-        killSwitchActive = KillSwitch.isActive(this)
+        loadLocalState()
         VpnStatus.addListener(listener)
         refresh()
+        // 收起时删掉了超时回调；再次展开时若过渡态仍有效，按剩余时间重新安排
+        val remaining = PENDING_TIMEOUT_MS - (SystemClock.elapsedRealtime() - pendingAt)
+        if (pendingState != null && remaining > 0) {
+            main.removeCallbacks(pendingExpired)
+            main.postDelayed(pendingExpired, remaining)
+        }
+    }
+
+    private fun loadLocalState() {
+        hasNode = Store.load(this).selected != null
+        killSwitchActive = KillSwitch.isActive(this)
     }
 
     override fun onStopListening() {
@@ -71,7 +79,7 @@ class MineTileService : TileService() {
     override fun onClick() {
         super.onClick()
         when (shownState()) {
-            VpnState.STARTED, VpnState.STARTING -> requestStop()
+            VpnState.STARTED, VpnState.STARTING -> if (isLocked) unlockAndRun { requestStop() } else requestStop()
             VpnState.STOPPED -> requestStart()
             else -> {} // 断开中：通常不到 1 秒
         }
@@ -119,7 +127,8 @@ class MineTileService : TileService() {
         }
         pendingState = null
         val s = VpnStatus.state
-        if (s == VpnState.STARTED && !ownVpnUp()) return VpnState.STOPPED
+        // 服务说已连接、系统里却没有本应用的 VPN 网络：显示"未连接"，点击会让服务原地重连
+        if (s == VpnState.STARTED && !VpnNetworks.ownVpnUp(this)) return VpnState.STOPPED
         return s
     }
 
@@ -158,17 +167,6 @@ class MineTileService : TileService() {
         refresh()
     }
 
-    /** 系统里是否存在本应用建立的 VPN 网络（本应用总在 VPN 内，能看到它和它的所有者）。 */
-    private fun ownVpnUp(): Boolean = runCatching {
-        val cm = getSystemService(ConnectivityManager::class.java)
-        val uid = Process.myUid()
-        @Suppress("DEPRECATION")
-        cm.allNetworks.any { n ->
-            val caps = cm.getNetworkCapabilities(n) ?: return@any false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && caps.ownerUid == uid
-        }
-    }.getOrDefault(true) // 查不到时不推翻服务报告的状态
-
     private fun openApp(connect: Boolean) {
         // 「打开并连接」走不导出的别名：其他应用无法借 MainActivity 让 VPN 连上
         val intent = Intent()
@@ -193,12 +191,6 @@ class MineTileService : TileService() {
         private var pendingState: Int? = null
         private var pendingVersion = -1L
         private var pendingAt = 0L
-
-        /** 控制中心没打开时也让系统下次绑定时重画（打开时由监听直接刷新）。 */
-        fun requestUpdate(context: Context) {
-            runCatching {
-                requestListeningState(context, ComponentName(context, MineTileService::class.java))
-            }
-        }
+        // 不调用 requestListeningState：它只对 Active 模式磁贴有效，普通模式每次展开都会重新读状态。
     }
 }

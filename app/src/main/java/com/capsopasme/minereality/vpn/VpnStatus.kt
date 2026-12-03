@@ -35,6 +35,14 @@ object VpnStatus {
         main.post { for (l in listeners) l.run() }
     }
 
+    /**
+     * 状态没变、但监听者该重读的东西变了（例如残留的断网保护被解除）时通知一次。
+     * 不加 [version]：不影响磁贴对"点击后服务是否给出新状态"的判断。
+     */
+    fun notifyListeners() {
+        main.post { for (l in listeners) l.run() }
+    }
+
     /** 在主线程调用。 */
     fun addListener(listener: Runnable) {
         listeners += listener

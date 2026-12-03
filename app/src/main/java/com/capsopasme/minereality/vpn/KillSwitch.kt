@@ -7,7 +7,8 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * 断网保护（需要 root）：用 iptables 拦下白名单应用「不经过 tun」的出站流量。
+ * 断网保护（需要 root）：用 iptables 拦下白名单应用「不经过 tun」的出站流量；
+ * 同时做白名单隔离：白名单外的应用不能「主动绑定 tun」经代理发出（见 [table]）。
  *
  * VPN 正常时白名单应用的流量都走 tun，规则不会命中；`:vpn` 进程被杀、tun 消失后，
  * 这些应用的流量会落到物理网卡上，被规则当场拒绝，而不是用真实 IP 直连。
@@ -18,7 +19,7 @@ import java.util.concurrent.TimeUnit
  *
  * - 只匹配白名单应用的 UID；其他应用、root、系统进程的数据包只多走几条 uid 比较规则。
  * - 本应用自身不拦：内核到节点的连接经 protect() 走物理网卡。
- * - 「局域网不走代理」打开时放行私有地址（这部分路由本来就不走 tun）。
+ * - 「局域网不走代理」打开时放行私有地址（这部分路由本来就不走 tun），但 DNS（53/853）除外。
  * - 用 iptables-restore 整表提交，规则替换是原子的。
  *
  * 所有方法都会阻塞（启动 su），不要在主线程调用。
@@ -27,6 +28,11 @@ object KillSwitch {
     private const val TAG = "KillSwitch"
     private const val CHAIN = "mr_ks"
     private const val BLOCK = "mr_ks_b"
+    /** 白名单隔离：只允许白名单 UID 从 tun 发出。 */
+    private const val ISOLATE = "mr_ks_t"
+
+    /** 系统私人 DNS（DoT）连接的属主 AID_DNS：白名单应用的加密 DNS 经 tun 发出时用它。 */
+    private const val AID_DNS = 1051
     private const val MARKER = "killswitch"
     private const val TIMEOUT_S = 10L
 
@@ -74,8 +80,8 @@ object KillSwitch {
         val (code, out) = su(script)
         if (code != 0) {
             Log.w(TAG, "apply failed ($code): $out")
-            // 半成品规则不留下（例如 IPv4 成功、IPv6 失败）
-            su(REMOVE_SCRIPT)
+            // 半成品规则不留下（例如 IPv4 成功、IPv6 失败）。没有 root 时脚本根本没运行，不必再试一次。
+            if (code != CODE_NO_SU) su(REMOVE_SCRIPT)
             marker(context).delete()
             return Result(false, if (code == 3 || code == 4) "写入 iptables 规则失败" else rootError(code, out))
         }
@@ -104,7 +110,8 @@ object KillSwitch {
         val f = marker(context)
         if (!f.exists()) return false
         val saved = runCatching { f.readText().trim().toInt() }.getOrNull()
-        if (saved != null && saved == bootCount(context)) return true
+        // 读不到开机次数（-1）时不能判定"同一次开机"，否则标记会永远有效
+        if (saved != null && saved >= 0 && saved == bootCount(context)) return true
         f.delete()
         return false
     }
@@ -116,6 +123,18 @@ object KillSwitch {
         // --noflush 下声明已存在的自定义链会先清空它，整张表在 COMMIT 时一次替换
         appendLine(":$CHAIN - [0:0]")
         appendLine(":$BLOCK - [0:0]")
+        appendLine(":$ISOLATE - [0:0]")
+        if (uids != null) {
+            // 白名单隔离：Linux 5.7+ 允许普通应用 setsockopt(SO_BINDTODEVICE, "tun0")，白名单外的应用
+            // 借此能把流量直接灌进 tun，经代理发出并拿到节点出口 IP（真机已复现）。
+            // 这里只让白名单 UID、本应用和 AID_DNS 从 tun 发出；没有所属 socket 的内核包（TCP RST、ICMP 回应等）放行。
+            appendLine("-A $CHAIN -o tun+ -j $ISOLATE")
+            appendLine("-A $ISOLATE -m owner ! --socket-exists -j RETURN")
+            appendLine("-A $ISOLATE -m owner --uid-owner $ownUid -j RETURN")
+            appendLine("-A $ISOLATE -m owner --uid-owner $AID_DNS -j RETURN")
+            for (uid in uids.sorted()) appendLine("-A $ISOLATE -m owner --uid-owner $uid -j RETURN")
+            appendLine("-A $ISOLATE -j REJECT")
+        }
         appendLine("-A $CHAIN -m owner --uid-owner $ownUid -j RETURN")
         if (uids == null) {
             appendLine("-A $CHAIN -m owner --uid-owner $APP_UID_RANGE -j $BLOCK")
@@ -124,6 +143,13 @@ object KillSwitch {
         }
         appendLine("-A $BLOCK -o lo -j RETURN")
         appendLine("-A $BLOCK -o tun+ -j RETURN")
+        if (lan.isNotEmpty()) {
+            // 局域网放行之前先拦 DNS：否则 VPN 断开后，域名查询会发到路由器（私有地址）再被明文转给运营商。
+            // VPN 正常时也挡住绕过系统 DNS、直接问路由器的应用（路由层排除做不到按端口区分，这里可以）。
+            appendLine("-A $BLOCK -p udp --dport 53 -j REJECT")
+            appendLine("-A $BLOCK -p tcp --dport 53 -j REJECT")
+            appendLine("-A $BLOCK -p tcp --dport 853 -j REJECT")
+        }
         for (dst in lan) appendLine("-A $BLOCK -d $dst -j RETURN")
         appendLine("-A $BLOCK -j REJECT")
         appendLine("COMMIT")
@@ -134,8 +160,10 @@ object KillSwitch {
           while ${'$'}T -w -D OUTPUT -j $CHAIN 2>/dev/null; do :; done
           ${'$'}T -w -F $CHAIN 2>/dev/null
           ${'$'}T -w -F $BLOCK 2>/dev/null
+          ${'$'}T -w -F $ISOLATE 2>/dev/null
           ${'$'}T -w -X $CHAIN 2>/dev/null
           ${'$'}T -w -X $BLOCK 2>/dev/null
+          ${'$'}T -w -X $ISOLATE 2>/dev/null
         done
         exit 0
     """.trimIndent()
@@ -156,12 +184,21 @@ object KillSwitch {
             return CODE_NO_SU to (e.message ?: "")
         }
         return try {
+            // 输出在另一个线程里边读边收：先等退出再读，输出超过管道容量时双方会互相等到超时
+            val output = StringBuilder()
+            val reader = Thread({
+                runCatching {
+                    val text = process.inputStream.use { it.readBytes().decodeToString() }
+                    synchronized(output) { output.append(text) }
+                }
+            }, "su-output").apply { isDaemon = true; start() }
             process.outputStream.use { it.write((script + "\n").toByteArray()) }
             if (!process.waitFor(TIMEOUT_S, TimeUnit.SECONDS)) {
                 process.destroyForcibly()
                 return CODE_TIMEOUT to ""
             }
-            process.exitValue() to process.inputStream.readBytes().decodeToString()
+            reader.join(1000)
+            process.exitValue() to synchronized(output) { output.toString() }
         } catch (e: Exception) {
             process.destroyForcibly()
             CODE_NO_SU to (e.message ?: "")

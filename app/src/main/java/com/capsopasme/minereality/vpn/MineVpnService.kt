@@ -79,14 +79,36 @@ class MineVpnService : VpnService() {
             post { stopInternal(null) }
             return START_NOT_STICKY
         }
+        if (intent?.action == VpnState.ACTION_RELOAD) {
+            // 只有界面确认服务在运行时才会发。没在连接时重载什么也不做，按停止的规则结束这次启动。
+            lastStartId = startId
+            post {
+                reloadInternal()
+                if (state == VpnState.STOPPED) exitForeground()
+            }
+            // 返回值会覆盖服务的"被杀后是否重建"：只在连接中/已连接时保持 STICKY，
+            // 否则进程恰好在 exitForeground 前被杀时，系统会以 null intent 重建并把 VPN 连上。
+            val running = state == VpnState.STARTED || state == VpnState.STARTING
+            return if (running) START_STICKY else START_NOT_STICKY
+        }
         // ACTION_START、系统"始终开启的 VPN"（action = android.net.VpnService）或进程重建（intent = null）
         if (prepare(this) != null) {
-            // 没有授权时不能以 systemExempted 类型进入前台。调用方（界面/磁贴/遥控）应先完成授权。
+            // 调用方（界面/磁贴/遥控）应先完成授权；这里只防点击与授权被撤销之间的极小窗口。
             lastStartId = startId
-            if (state == VpnState.STOPPED) {
-                setState(VpnState.STOPPED, "没有 VPN 授权，请在应用内重新连接")
-                stopSelfResult(startId)
-            }
+            // 经 startForegroundService 启动后，不调用 startForeground 就停止会被系统判为崩溃。
+            // 没有授权时 systemExempted 可能被拒绝，尽力而为。
+            val stopped = state == VpnState.STOPPED
+            runCatching {
+                startForeground(
+                    ServiceNotification.ID,
+                    if (stopped) notification.build("没有 VPN 授权", null, withStopAction = false) else connectedNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED,
+                )
+            }.onFailure { Log.w(TAG, "startForeground without VPN permission refused", it) }
+            if (!stopped) return START_STICKY // 授权被撤销时 onRevoke 会负责停止
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            setState(VpnState.STOPPED, "没有 VPN 授权，请在应用内重新连接")
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
         pendingStarts.incrementAndGet()
@@ -155,9 +177,16 @@ class MineVpnService : VpnService() {
     private fun startInternal() {
         pendingStarts.decrementAndGet()
         if (state != VpnState.STOPPED) {
-            // 已在运行：重复的"开"。重新报告一次当前状态，让刚点击的磁贴立刻回到真实状态。
-            setState(state, lastError)
-            return
+            if (state == VpnState.STARTED && !VpnNetworks.ownVpnUp(this)) {
+                // 报告已连接，但系统里已没有本应用的 VPN 网络：用户此时点"开"就是要恢复，
+                // 原地重建（断网保护规则保留，连上后重新写入）。磁贴也正是在这种情况下显示"未连接"。
+                Log.w(TAG, "VPN network missing while STARTED, reconnecting")
+                teardown()
+            } else {
+                // 已在运行：重复的"开"。重新报告一次当前状态，让刚点击的磁贴立刻回到真实状态。
+                setState(state, lastError)
+                return
+            }
         }
         setState(VpnState.STARTING, null)
         try {
@@ -171,11 +200,12 @@ class MineVpnService : VpnService() {
             val profile = Store.load(this)
             val node = profile.selected ?: throw IllegalStateException("还没有节点，请先导入")
             ensureLibbox()
+            // 不调用 server.start()：那只是给 CommandClient 用的 gRPC unix socket 监听，本应用不用。
             val server = CommandServer(handler, platform)
-            server.start()
             commandServer = server
             monitor.start()
             server.startOrReloadService(buildConfig(node, profile.settings, fresh = true), overrides(profile.settings))
+            removeConfigSnapshot()
             nodeName = node.name
             registerIdleReceiver()
             // tun 已建立，再写断网保护规则（先于 STARTED，界面收到状态时能读到规则是否生效）
@@ -196,6 +226,7 @@ class MineVpnService : VpnService() {
             val profile = Store.load(this)
             val node = profile.selected ?: throw IllegalStateException("没有可用节点")
             server.startOrReloadService(buildConfig(node, profile.settings, fresh = false), overrides(profile.settings))
+            removeConfigSnapshot()
             nodeName = node.name
             // 白名单、局域网开关或断网保护开关可能变了
             syncKillSwitch(profile.settings)
@@ -296,14 +327,34 @@ class MineVpnService : VpnService() {
         monitor.stop()
     }
 
+    /** 当前日志文件里记录的节点与是否详细日志（只在控制线程访问）。 */
+    private var logNodeId: String? = null
+    private var logDebug = false
+
     /**
-     * 每次连接重新开始一个日志文件；重载（切节点、改名单）时超过 [LOG_MAX_BYTES] 也重新开始，
-     * 打开详细日志后长时间不断开也不会无限增长。
+     * 每次连接重新开始一个日志文件。重载时以下情况也重新开始：
+     * - 超过 [LOG_MAX_BYTES]：打开详细日志后长时间不断开也不会无限增长；
+     * - 换了节点：日志里只会出现当前节点的地址，复制日志时的脱敏总能覆盖到（删掉的节点不会残留）；
+     * - 关掉了详细日志：之前的访问记录随之清除。
      */
     private fun buildConfig(node: com.capsopasme.minereality.data.Node, settings: Settings, fresh: Boolean): String {
         val log = BoxFiles.logFile(this)
-        if (fresh || log.length() > LOG_MAX_BYTES) log.delete()
+        val restart = fresh || log.length() > LOG_MAX_BYTES || node.id != logNodeId || (logDebug && !settings.debugLog)
+        if (restart) log.delete()
+        logNodeId = node.id
+        logDebug = settings.debugLog
         return ConfigBuilder.build(node, settings, log.path)
+    }
+
+    /**
+     * 内核每次启动/重载都把完整配置（含 UUID、公钥、服务器地址）写到 `files/configuration.json`，
+     * 只供崩溃报告附带。本应用不收集崩溃报告：用完即删，不留明文凭据。
+     * 旧版本开过 `cache_file`，留下的 `cache.db`（全部查询过的域名）也一并删除。
+     */
+    private fun removeConfigSnapshot() {
+        runCatching { File(filesDir, "configuration.json").delete() }
+        runCatching { File(BoxFiles.workDir(this), "cache.db").delete() }
+        runCatching { File(filesDir, "cache.db").delete() }
     }
 
     /**
@@ -326,7 +377,9 @@ class MineVpnService : VpnService() {
         val builder = Builder()
             .setSession("MineReality")
             .setMtu(options.mtu)
-            // 不调用 setMetered(false)：默认跟随底层网络，走移动数据时应用能正确知道"按流量计费"。
+            // targetSdk ≥ Q 时 VPN 默认被当成计费网络（连 Wi-Fi 也一样）；
+            // 必须显式 setMetered(false) 才会跟随底层网络：Wi-Fi 不计费，移动数据计费。
+            .setMetered(false)
 
         options.inet4Address.let { while (it.hasNext()) it.next().let { p -> builder.addAddress(p.address(), p.prefix()) } }
         options.inet6Address.let { while (it.hasNext()) it.next().let { p -> builder.addAddress(p.address(), p.prefix()) } }
@@ -415,6 +468,8 @@ class MineVpnService : VpnService() {
         if (idleReceiverRegistered) return
         registerReceiver(idleReceiver, IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED), RECEIVER_NOT_EXPORTED)
         idleReceiverRegistered = true
+        // 广播只报告变化：若启动时（例如进程被杀后重建）设备已在深度休眠，立即补一次暂停。
+        if (getSystemService(PowerManager::class.java).isDeviceIdleMode) commandServer?.pause()
     }
 
     private fun unregisterIdleReceiver() {
@@ -489,7 +544,6 @@ class MineVpnService : VpnService() {
                 callbacks.finishBroadcast()
             }
         }
-        MineTileService.requestUpdate(this)
         if (newState == VpnState.STOPPED) {
             sendBroadcast(
                 Intent(VpnState.ACTION_STOPPED).setPackage(packageName).putExtra(VpnState.EXTRA_ERROR, error),

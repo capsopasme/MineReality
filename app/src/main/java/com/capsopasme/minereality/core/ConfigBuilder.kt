@@ -18,6 +18,8 @@ object ConfigBuilder {
     /** TUN 地址刻意避开私有网段，否则排除局域网路由时会把 TUN 自己的 DNS 地址也排除掉。 */
     private const val TUN_INET4 = "198.18.0.1/30"
     private const val TUN_INET6 = "2001:2::1/126"
+    /** TUN 自身所在网段：除 53 端口（已被劫持）外，发往这里的流量没有意义，不该经代理发到节点。 */
+    private val TUN_SUBNETS = listOf("198.18.0.0/30", "2001:2::/126")
 
     private const val REMOTE_DNS = "1.1.1.1"
 
@@ -42,10 +44,9 @@ object ConfigBuilder {
             .put("inbounds", JSONArray().put(tun(settings)))
             .put("outbounds", JSONArray().put(vless(node, settings)))
             .put("route", route(settings))
-            .put(
-                "experimental",
-                JSONObject().put("cache_file", JSONObject().put("enabled", true).put("store_dns", true)),
-            )
+        // 不开 experimental.cache_file：开了 store_dns 后 DNS 缓存完全改走 bbolt 数据库（不再用内存 LRU），
+        // 每条新响应一次写事务并 fsync 闪存，还会把全部查询过的域名明文落盘。
+        // 本应用没有 selector / FakeIP / 规则集，用不到缓存文件；乐观缓存在纯内存下同样生效。
         return root.toString()
     }
 
@@ -79,6 +80,8 @@ object ConfigBuilder {
             .put("address", JSONArray().put(TUN_INET4).put(TUN_INET6))
             .put("auto_route", true)
             .put("stack", "mixed")
+            // 每个 UDP 会话（xudp）各占一条到节点的连接；上游默认空闲 5 分钟才释放，缩短可少维持空闲连接。
+            .put("udp_timeout", "1m")
         if (settings.bypassLan) {
             tun.put("route_exclude_address", JSONArray(PRIVATE_ROUTES))
         }
@@ -109,6 +112,8 @@ object ConfigBuilder {
     private fun route(settings: Settings): JSONObject {
         val rules = JSONArray()
             .put(JSONObject().put("port", 53).put("action", "hijack-dns"))
+            // 例如系统"自动"私人 DNS 会对 TUN 的 DNS 地址试探 853 端口：本地直接拒绝，不让它变成一次到节点的连接。
+            .put(JSONObject().put("ip_cidr", JSONArray(TUN_SUBNETS)).put("action", "reject"))
         if (!settings.ipv6) {
             rules.put(JSONObject().put("ip_version", 6).put("action", "reject"))
         }

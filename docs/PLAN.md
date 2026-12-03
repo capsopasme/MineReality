@@ -57,7 +57,7 @@
 - TileService 普通模式（控制中心打开时绑定）；可见期间订阅进程内状态，变化立刻重画（v0.5.1 起，见 §8）。
 - 未授权时 `startActivityAndCollapse(PendingIntent)` 打开透明 Activity 调用 `VpnService.prepare()`。
 - 状态：开 / 关；无节点时显示"未导入节点"，点击打开应用；点击后的"连接中/断开中"在服务给出新状态或 15 秒后回到真实状态。点击发明确的开/关。
-- 锁屏点击是否 `unlockAndRun` 为可选项。
+- 锁屏：连接直接执行，断开先 `unlockAndRun`（v0.9.0）。
 - 单色矢量图标；长按通过 `ACTION_QS_TILE_PREFERENCES` 打开 App。
 
 ### 4.4 其他必要功能
@@ -65,7 +65,7 @@
 - `onRevoke`：被其他 VPN（如 NekoBox）抢占时干净退出、同步磁贴，不自动抢回。
 - 默认屏蔽 QUIC（UDP 443），应用回落 TCP。
 - `route_exclude_address` 排除私有/局域网地址（libbox 转为 `excludeRoute`）。
-- DNS：真实 IP 模式（不用 FakeIP，避免频繁开关后应用缓存假地址）；DNS 经代理以 TCP/DoT 查询远端；启用 1.14 乐观缓存 `optimistic` + `store_dns`。
+- DNS：真实 IP 模式（不用 FakeIP，避免频繁开关后应用缓存假地址）；DNS 经代理以 TCP 查询远端；启用 1.14 乐观缓存 `optimistic`（纯内存，不开 `cache_file`，见 §13）。
 - 与 bindhosts 共存：解析先查 hosts，白名单应用仍生效（需实测确认）。
 - 前台通知：IMPORTANCE_MIN 渠道、内容静态，不显示实时网速；网速只在界面可见时统计。
 - 日志：默认 warn，内存环形缓冲，一键导出。
@@ -119,6 +119,7 @@
 | v0.6.0 | 界面重做：扁平极简、森林绿、大开关居中（见 §10） |
 | v0.7.0 | 遥控入口（Assistant 联动，见 §11） |
 | v0.8.0 | 暴露风险审查后的加固：断网保护（见 §12）、指纹收紧、排除设备迁移、锁屏隐藏节点名等 |
+| v0.9.0 | 全面审查后的修复：计费网络、DNS 缓存落盘、断网保护 DNS、界面状态同步等（见 §13） |
 
 实测后对原规划的修正：
 
@@ -129,7 +130,7 @@
 - **连接归属查询直接返回未知**：内核在安卓上默认对每个新连接做一次到 system_server 的 Binder 查询（仅用于连接列表展示）。
 - **ANY 查询本地回 NOTIMP**：实测有应用每秒数十次 ANY 查询。
 - **多节点切换先用整体重载**：实测 0.22 s 且不漏流量，暂不引入 selector + gRPC 客户端的复杂度。
-- **不调用 `setMetered(false)`**：默认跟随底层网络，走移动数据时应用能正确识别按流量计费。
+- ~~不调用 `setMetered(false)`~~（v0.9.0 更正：targetSdk ≥ Q 时 VPN 默认按计费网络处理，必须调用 `setMetered(false)` 才跟随底层网络，见 §13）。
 - **网络变化判定**：网络对象 / 网卡 / IPv4 地址任一变化才通知内核（换 Wi-Fi 热点时网卡名不变但网络对象变化；IPv6 临时地址轮换不触发重置）。
 
 v0.5.1 修正：
@@ -198,13 +199,40 @@ am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
 | 锁屏 | 通知 `VISIBILITY_SECRET`，磁贴锁屏时不显示节点名 |
 | 「打开并连接」入口 | 改为不导出的 activity-alias，其他应用无法让 VPN 连上 |
 | TUN 地址上的 system 栈监听端口 | 不改：换 gvisor 栈费电。本机任何应用都能连到该端口（可被扫描发现）；未知连接不会被转发，但上游 sing-tun 不关闭它们（句柄泄漏，属上游问题） |
-| 局域网 DNS 绕过劫持 | 不改：路由层排除无法按端口区分，且只影响硬编码路由器 DNS 的少数应用 |
+| 局域网 DNS 绕过劫持 | 路由层排除无法按端口区分；开启断网保护时由 iptables 拦截白名单应用发往非 tun 的 53/853（v0.9.0） |
 
 ### 断网保护
 
 - 不用系统「屏蔽未使用 VPN 的连接」：它封锁 uid 0–99999 整段，放行名单只能按包名，VPN 连着时 root 进程与 adb shell 也断网。
-- 改用 iptables（`filter` 表，链 `mr_ks` / `mr_ks_b`，`OUTPUT` 首条跳转）：只匹配白名单应用 UID（全局模式为 10000–19999），放行 `lo`、`tun+`，「局域网不走代理」时放行私有地址，其余 `REJECT`。本应用 UID 永不拦截。
+- 改用 iptables（`filter` 表，链 `mr_ks` / `mr_ks_b`，`OUTPUT` 首条跳转）：只匹配白名单应用 UID（全局模式为 10000–19999），放行 `lo`、`tun+`，「局域网不走代理」时先拒绝 53/853 再放行私有地址，其余 `REJECT`。本应用 UID 永不拦截。
+- 已知不覆盖：系统私人 DNS 的 DoT 连接属于 `AID_DNS`（所有应用共用），无法按应用拦截；严格模式下 VPN 断开期间域名查询会直接发给该解析器（设置页已提示）。
 - 写入：连上后（tun 已建立）与每次重载；用 `iptables-restore --noflush` 整表原子替换。
 - 移除：手动断开（界面、磁贴、通知、遥控、系统设置断开、被其他 VPN 接管）、关闭开关。意外退出与重连失败时保留，界面显示「断网保护中」并可一键解除。
 - 是否生效看 `files/killswitch` 标记（记录开机次数，重启后自动失效，与 iptables 规则一致）。
 - 开机到 VPN 连上之前不受保护。
+
+## 13. 全面审查修复（v0.9.0）
+
+对照外部审查报告逐条核对源码（sing-box 1.14.6 源码、AOSP 文档）后的处理：
+
+| 项 | 处理 |
+|---|---|
+| 计费网络 | 补 `setMetered(false)`：此前 Wi-Fi 下白名单应用也被当成按流量计费 |
+| `cache_file` + `store_dns` | 关闭。开启时 DNS 缓存完全走 bbolt（每条新响应一次写事务 + fsync），并把全部域名明文落盘；乐观缓存改为纯内存。旧 `cache.db` 启动时删除 |
+| 内核配置快照 | libbox 每次启动/重载写 `files/configuration.json`（含完整凭据），用完即删 |
+| gRPC 监听 | 不再调用 `CommandServer.start()`（本应用不用 CommandClient） |
+| `udp_timeout` | 1 分钟（上游 5 分钟），每个 UDP 会话各占一条到节点的连接 |
+| 发往 TUN 自身网段 | 除 53（已劫持）外直接拒绝，例如"自动"私人 DNS 对 853 的试探 |
+| 断网保护 DNS | 局域网放行前先拒绝 53/853，VPN 断开后不再经路由器明文泄漏域名 |
+| 白名单隔离 | 见下：白名单外的应用绑定 tun 经代理发出（真机复现），由断网保护的 iptables 一并拦截 |
+| 主页状态 | 绑定前查服务是否在运行，不在就显示未连接（此前在后台被磁贴断开后回到主页仍显示已连接）；停止广播在已绑定时不覆盖 AIDL 状态 |
+| 磁贴 | "已连接但系统没有 VPN 网络"时点击由服务原地重连（此前点不动）；过渡态超时在重新展开时重新安排；锁屏断开先解锁；删除无效的 `requestListeningState` |
+| 二级页 | 未绑定时的重载改发 `ACTION_RELOAD`，不再静默丢失；切换/删除节点不再依赖未就绪的状态 |
+| 配置读写 | 读-改-写同一把锁；读不出时不写入（此前一次读失败会清空全部节点），损坏文件另存为 `profile.json.bad` |
+| 日志 | 换节点或关闭详细日志时重新开始；复制时也抹掉 SNI |
+| 其他 | 未授权分支先进入前台再停止；遥控在连接失败时立即返回、解除残留断网保护时有超时；su 输出并发读取；链接备注宽松解析、`pbk`/`sid` 格式校验；下载管理器可勾选；功耗脚本兼容 `appId=`；主页时长只重组一行 |
+
+审查中判断为不成立或不采纳的：logcat 泄漏（release 下 libbox 不写 logcat）；按 Light Doze 暂停（会关闭空闲连接、影响推送，上游也只处理深度休眠）；拦截 `AID_DNS`（会让所有应用断 DNS）；`exitForeground` 竞态（`startInternal` 会重新进入前台）。
+`SO_BINDTODEVICE("tun0")` 绕过白名单：**真机已复现**（白名单外的 Termux 执行 `curl --interface tun0 https://ifconfig.me` 返回节点出口 IP）。
+处理：断网保护开启且使用白名单时，iptables 增加链 `mr_ks_t`，`OUTPUT -o tun+` 只放行白名单 UID、本应用、`AID_DNS`(1051) 和无所属 socket 的内核包，其余 `REJECT`。
+未开断网保护（无 root）时无法拦截，这是安卓内核行为，非 root 客户端普遍存在；全局模式下所有应用本就走 VPN，不涉及。

@@ -25,7 +25,8 @@ fi
 mkdir -p "$STATE"
 
 uid_of() {
-  dumpsys package "$1" 2>/dev/null | grep -m1 'userId=' | sed 's/.*userId=\([0-9]*\).*/\1/'
+  # Android 12 起 dumpsys 输出 appId=，旧版本是 userId=
+  dumpsys package "$1" 2>/dev/null | grep -m1 -E '(appId|userId)=' | sed -E 's/.*(appId|userId)=([0-9]+).*/\2/'
 }
 
 # 10123 -> u0a123

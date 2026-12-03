@@ -1,5 +1,6 @@
 package com.capsopasme.minereality.ui
 
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -20,6 +21,9 @@ data class VpnSnapshot(val state: Int, val error: String?, val node: String, val
  *
  * 以 flags = 0 绑定：VPN 没运行时不会为了查状态而拉起服务进程；
  * 服务一启动，系统会自动完成这次挂起的绑定。
+ *
+ * 但服务没运行时这次绑定不会有任何回调，界面会一直停在上次看到的状态（例如在后台被磁贴断开后，
+ * 回到主页仍显示"已连接"）。所以绑定前先查一次服务是否在运行，没运行就直接报告"未连接"。
  */
 class VpnClient(
     private val context: Context,
@@ -45,18 +49,34 @@ class VpnClient(
         override fun onServiceDisconnected(name: ComponentName?) {
             // :vpn 进程意外退出
             service = null
-            onChange(VpnSnapshot(VpnState.STOPPED, null, "", 0L))
+            onChange(STOPPED)
         }
 
         override fun onBindingDied(name: ComponentName?) {
             service = null
+            onChange(STOPPED)
             unbind()
             bind()
         }
     }
 
+    /** 已与运行中的服务建立连接：此时 AIDL 回调是权威状态。 */
+    val isConnected: Boolean get() = service != null
+
+    /**
+     * 本应用的 VPN 服务此刻是否在运行（已启动或被绑定都算）。
+     * getRunningServices 已弃用，但仍返回调用方自己的服务，一次本地 Binder 调用。
+     */
+    fun serviceRunning(): Boolean = runCatching {
+        @Suppress("DEPRECATION")
+        context.getSystemService(ActivityManager::class.java)
+            .getRunningServices(Int.MAX_VALUE)
+            .any { it.service.className == MineVpnService::class.java.name }
+    }.getOrDefault(true) // 查不到时保留原状态，等绑定结果
+
     fun bind() {
         if (bound) return
+        if (!serviceRunning()) onChange(STOPPED)
         bound = context.bindService(
             Intent(context, MineVpnService::class.java).setAction(VpnState.ACTION_BIND),
             connection,
@@ -87,7 +107,26 @@ class VpnClient(
         }
     }
 
+    /**
+     * 让运行中的服务重新读配置。还没绑上（刚打开页面、或已在 onStop 解绑）时改发 intent，
+     * 不能像以前那样静默丢掉——那样设置已经写盘，但正在运行的连接不会生效。
+     * 服务没在运行就什么都不做：下次连接本来就会读最新配置。
+     */
     fun reload() {
-        service?.let { runCatching { it.reload() } }
+        val s = service
+        if (s != null && runCatching { s.reload() }.isSuccess) return
+        if (!serviceRunning()) return
+        runCatching {
+            context.startService(Intent(context, MineVpnService::class.java).setAction(VpnState.ACTION_RELOAD))
+        }
+    }
+
+    /** 只在服务运行时才发"关"：避免为了一个空操作拉起服务（停止时还会顺带解除断网保护）。 */
+    fun stopIfRunning() {
+        if (service != null || serviceRunning()) stop()
+    }
+
+    private companion object {
+        val STOPPED = VpnSnapshot(VpnState.STOPPED, null, "", 0L)
     }
 }

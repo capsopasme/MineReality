@@ -128,11 +128,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 启动失败往往在绑定完成之前就结束了，错误信息靠这条应用内广播补上。 */
+    /**
+     * 启动失败往往在绑定完成之前就结束了，错误信息靠这条应用内广播补上。
+     * 已经绑上服务时以 AIDL 回调为准：广播是异步的，快速"断开→重连"时上一次的 STOPPED
+     * 可能晚于新一次的 STARTING/STARTED 到达，不能用它覆盖。
+     */
     private val stoppedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            snapshot = VpnSnapshot(VpnState.STOPPED, intent.getStringExtra(VpnState.EXTRA_ERROR), snapshot.node, 0L)
             killSwitchActive = KillSwitch.isActive(this@MainActivity)
+            if (client.isConnected) return
+            snapshot = VpnSnapshot(VpnState.STOPPED, intent.getStringExtra(VpnState.EXTRA_ERROR), snapshot.node, 0L)
         }
     }
 
@@ -309,35 +314,33 @@ private fun MainScreen(
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(6.dp))
-        val sub = when {
-            nodeName == null -> "尚未导入节点"
-            state == VpnState.STARTED && snapshot.connectedAt > 0 ->
-                "$nodeName · ${elapsedText(snapshot.connectedAt, ticking = visible)}"
-            else -> nodeName
+        val subModifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp)
+        if (nodeName != null && state == VpnState.STARTED && snapshot.connectedAt > 0) {
+            // 每秒变化的时长单独成一个组件：只重组这一行文字，不带动整个主页
+            ConnectedSubtitle(nodeName, snapshot.connectedAt, ticking = visible, modifier = subModifier)
+        } else {
+            SubtitleText(nodeName ?: "尚未导入节点", subModifier)
         }
-        Text(
-            sub,
-            style = Type.body,
-            color = p.text2,
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp),
-        )
-        // 错误占位固定高度，出现/消失时界面不跳动
-        Box(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 32.dp, vertical = 6.dp), contentAlignment = Alignment.TopCenter) {
+        // 错误占位固定高度（容得下"原因 + 断网保护"两行），出现/消失时界面不跳动
+        Box(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 32.dp, vertical = 6.dp), contentAlignment = Alignment.TopCenter) {
             when {
-                // VPN 已停但规则还在：白名单应用此刻没有网络，必须让用户知道并能解除
-                state == VpnState.STOPPED && killSwitchActive -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "断网保护中：白名单应用已断网",
-                        style = Type.caption,
-                        color = p.danger,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    TextAction(if (lifting) "解除中…" else "解除", enabled = !lifting, color = p.accent, onClick = onLiftKillSwitch)
+                // VPN 已停但规则还在：白名单应用此刻没有网络，必须让用户知道并能解除；
+                // 意外断开的原因（如重连失败）也要同时显示，不能被这条提示盖住
+                state == VpnState.STOPPED && killSwitchActive -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (!error.isNullOrBlank()) {
+                        Text(error, style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "断网保护中：白名单应用已断网",
+                            style = Type.caption,
+                            color = p.danger,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        TextAction(if (lifting) "解除中…" else "解除", enabled = !lifting, color = p.accent, onClick = onLiftKillSwitch)
+                    }
                 }
                 !error.isNullOrBlank() ->
                     Text(error, style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -364,11 +367,25 @@ private fun MainScreen(
     }
 }
 
+@Composable
+private fun SubtitleText(text: String, modifier: Modifier) {
+    Text(
+        text,
+        style = Type.body,
+        color = LocalPalette.current.text2,
+        textAlign = TextAlign.Center,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
+}
+
 /**
- * 连接时长 HH:MM:SS。只在界面可见时每秒刷新（对齐到整秒），不可见时停止，不产生任何后台唤醒。
+ * "节点 · 连接时长 HH:MM:SS"。只在界面可见时每秒刷新（对齐到整秒），不可见时停止，不产生任何后台唤醒。
+ * 读取 `now` 的只有这个组件，每秒的重组限制在这一行。
  */
 @Composable
-private fun elapsedText(connectedAt: Long, ticking: Boolean): String {
+private fun ConnectedSubtitle(nodeName: String, connectedAt: Long, ticking: Boolean, modifier: Modifier) {
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(connectedAt, ticking) {
         if (!ticking) return@LaunchedEffect
@@ -378,7 +395,7 @@ private fun elapsedText(connectedAt: Long, ticking: Boolean): String {
         }
     }
     val s = ((now - connectedAt) / 1000).coerceAtLeast(0)
-    return "%02d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60)
+    SubtitleText("$nodeName · %02d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60), modifier)
 }
 
 /**
