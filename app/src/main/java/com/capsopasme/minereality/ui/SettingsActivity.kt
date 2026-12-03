@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.Settings as SystemSettings
@@ -86,8 +87,15 @@ class SettingsActivity : ComponentActivity() {
         super.onStop()
     }
 
-    private fun update(transform: (Settings) -> Settings) {
-        settings = Store.update(this) { it.copy(settings = transform(it.settings)) }.settings
+    /** 读写配置失败时界面保持原样（不能拿空配置把所有开关重置成默认值）。 */
+    private fun update(transform: (Settings) -> Settings): Boolean {
+        val next = Store.update(this) { it.copy(settings = transform(it.settings)) }
+        if (next == null) {
+            Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        settings = next.settings
+        return true
     }
 
     /**
@@ -224,7 +232,8 @@ class SettingsActivity : ComponentActivity() {
                 Hairline(inset = 0.dp)
                 strictPrivateDns?.let { server ->
                     Note(
-                        "私人 DNS 为严格模式（$server）：白名单应用的域名查询会经隧道直接发给它，不经过本应用的远端 DNS。" +
+                        "私人 DNS 为严格模式（$server）：白名单应用的域名查询会经隧道直接发给它，不经过本应用的远端 DNS；" +
+                            "VPN 意外断开时，断网保护也拦不住这部分查询（加密连接由系统发出，所有应用共用）。" +
                             "如果这是国内解析器，建议在系统设置里改为「自动」或关闭。",
                         warn = true,
                     )

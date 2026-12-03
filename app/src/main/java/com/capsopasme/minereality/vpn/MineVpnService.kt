@@ -53,6 +53,8 @@ class MineVpnService : VpnService() {
 
     // 以下字段只在控制线程访问
     private var commandServer: CommandServer? = null
+    /** openTun 可能在内核的线程里被调用，teardown 在控制线程读。 */
+    @Volatile
     private var tunFd: ParcelFileDescriptor? = null
     @Volatile private var nodeName: String = ""
     /** 连上时的 elapsedRealtime，未连接为 0；切换节点（重载）不重置。 */
@@ -88,7 +90,8 @@ class MineVpnService : VpnService() {
             }
             // 返回值会覆盖服务的"被杀后是否重建"：只在连接中/已连接时保持 STICKY，
             // 否则进程恰好在 exitForeground 前被杀时，系统会以 null intent 重建并把 VPN 连上。
-            val running = state == VpnState.STARTED || state == VpnState.STARTING
+            // 还没轮到控制线程执行的"开"也算（此时 state 仍是 STOPPED）：否则这里会覆盖掉它的 START_STICKY
+            val running = state == VpnState.STARTED || state == VpnState.STARTING || pendingStarts.get() > 0
             return if (running) START_STICKY else START_NOT_STICKY
         }
         // ACTION_START、系统"始终开启的 VPN"（action = android.net.VpnService）或进程重建（intent = null）
@@ -204,8 +207,12 @@ class MineVpnService : VpnService() {
             val server = CommandServer(handler, platform)
             commandServer = server
             monitor.start()
-            server.startOrReloadService(buildConfig(node, profile.settings, fresh = true), overrides(profile.settings))
-            removeConfigSnapshot()
+            // 内核在解析配置之前就写下快照：启动失败抛异常时也要删
+            try {
+                server.startOrReloadService(buildConfig(node, profile.settings, fresh = true), overrides(profile.settings))
+            } finally {
+                removeConfigSnapshot()
+            }
             nodeName = node.name
             registerIdleReceiver()
             // tun 已建立，再写断网保护规则（先于 STARTED，界面收到状态时能读到规则是否生效）
@@ -225,8 +232,11 @@ class MineVpnService : VpnService() {
         try {
             val profile = Store.load(this)
             val node = profile.selected ?: throw IllegalStateException("没有可用节点")
-            server.startOrReloadService(buildConfig(node, profile.settings, fresh = false), overrides(profile.settings))
-            removeConfigSnapshot()
+            try {
+                server.startOrReloadService(buildConfig(node, profile.settings, fresh = false), overrides(profile.settings))
+            } finally {
+                removeConfigSnapshot()
+            }
             nodeName = node.name
             // 白名单、局域网开关或断网保护开关可能变了
             syncKillSwitch(profile.settings)
@@ -347,7 +357,7 @@ class MineVpnService : VpnService() {
     }
 
     /**
-     * 内核每次启动/重载都把完整配置（含 UUID、公钥、服务器地址）写到 `files/configuration.json`，
+     * 内核每次启动/重载的第一步就把完整配置（含 UUID、公钥、服务器地址）写到 `files/configuration.json`，
      * 只供崩溃报告附带。本应用不收集崩溃报告：用完即删，不留明文凭据。
      * 旧版本开过 `cache_file`，留下的 `cache.db`（全部查询过的域名）也一并删除。
      */
@@ -546,7 +556,9 @@ class MineVpnService : VpnService() {
         }
         if (newState == VpnState.STOPPED) {
             sendBroadcast(
-                Intent(VpnState.ACTION_STOPPED).setPackage(packageName).putExtra(VpnState.EXTRA_ERROR, error),
+                Intent(VpnState.ACTION_STOPPED).setPackage(packageName)
+                    .putExtra(VpnState.EXTRA_ERROR, error)
+                    .putExtra(VpnState.EXTRA_AT, android.os.SystemClock.elapsedRealtime()),
             )
         }
     }
@@ -567,8 +579,12 @@ class MineVpnService : VpnService() {
         }
 
         override fun registerCallback(callback: IVpnCallback) {
-            synchronized(callbacks) { callbacks.register(callback) }
-            runCatching { callback.onStateChanged(state, lastError, nodeName, connectedAt) }
+            // 注册和发首个快照放在同一把锁里：setState 广播也持这把锁，新注册端不会先收到新状态、
+            // 再被这里的旧快照覆盖（oneway 调用不阻塞，持锁发送没有死锁风险）
+            synchronized(callbacks) {
+                callbacks.register(callback)
+                runCatching { callback.onStateChanged(state, lastError, nodeName, connectedAt) }
+            }
         }
 
         override fun unregisterCallback(callback: IVpnCallback) {

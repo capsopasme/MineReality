@@ -5,6 +5,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.widget.Toast
 import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -110,7 +111,11 @@ class AppsActivity : ComponentActivity() {
         // 顺便清理已卸载的应用
         val next = selected.filter { installed == null || it in installed }.toSet()
         if (next == initial) return
-        Store.update(this) { it.copy(settings = it.settings.copy(allowedApps = next)) }
+        if (Store.update(this) { it.copy(settings = it.settings.copy(allowedApps = next)) } == null) {
+            // 读写配置失败：不更新 initial，下次离开页面会再试
+            Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
+            return
+        }
         initial = next
         client.reload()
     }

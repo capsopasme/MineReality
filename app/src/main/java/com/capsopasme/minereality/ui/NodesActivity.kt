@@ -2,6 +2,7 @@ package com.capsopasme.minereality.ui
 
 import android.content.ClipboardManager
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -26,7 +27,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,7 +39,7 @@ import com.capsopasme.minereality.data.Node
 import com.capsopasme.minereality.data.Profile
 import com.capsopasme.minereality.data.Store
 import com.capsopasme.minereality.data.VlessLink
-import com.capsopasme.minereality.vpn.VpnState
+import com.capsopasme.minereality.vpn.BoxFiles
 
 /**
  * 节点管理：点一下选用（已连接时立即切换），长按删除，右上角导入 vless:// 链接。
@@ -47,14 +47,14 @@ import com.capsopasme.minereality.vpn.VpnState
 class NodesActivity : ComponentActivity() {
 
     private var profile by mutableStateOf(Profile())
-    private var vpnState by mutableIntStateOf(VpnState.STOPPED)
     private lateinit var client: VpnClient
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         profile = Store.load(this)
-        client = VpnClient(applicationContext) { vpnState = it.state }
+        // 只用来通知服务重载/断开，本页不显示连接状态
+        client = VpnClient(applicationContext) { }
         setContent { AppTheme { NodesScreen() } }
     }
 
@@ -70,12 +70,12 @@ class NodesActivity : ComponentActivity() {
     }
 
     /*
-     * 不按 vpnState 判断要不要通知服务：刚进入页面时绑定还没完成，vpnState 仍是初始的 STOPPED，
+     * 不按连接状态判断要不要通知服务：刚进入页面时绑定还没完成，拿不到真实状态，
      * 这时切换/删除会被漏掉。服务在没连接时会忽略重载，所以直接发。
      */
     private fun select(node: Node) {
         if (node.id == profile.selected?.id) return
-        profile = Store.update(this) { it.copy(selectedId = node.id) }
+        profile = Store.update(this) { it.copy(selectedId = node.id) } ?: return saveFailed()
         client.reload()
     }
 
@@ -84,15 +84,19 @@ class NodesActivity : ComponentActivity() {
         profile = Store.update(this) { p ->
             val rest = p.nodes.filterNot { it.id == node.id }
             p.copy(nodes = rest, selectedId = if (wasSelected) rest.firstOrNull()?.id else p.selectedId)
-        }
+        } ?: return saveFailed()
+        val running = client.serviceRunning()
         if (wasSelected) {
             if (profile.selected != null) {
-                client.reload()
+                client.reload() // 换了节点，服务会重新开始日志
             } else {
                 // 节点删光了：服务在运行就断开（没运行时不发，免得顺带解除残留的断网保护）
                 client.stopIfRunning()
             }
         }
+        // 复制日志时只能按现存节点脱敏：日志里可能还有被删节点的地址时，直接删掉日志。
+        // 连接中的日志只含当前节点（换节点会重新开始），所以只有"没在运行"或"删光后断开"两种情况要删。
+        if (!running || profile.selected == null) runCatching { BoxFiles.logFile(this).delete() }
     }
 
     /** @return 给对话框显示的错误文本；null 表示全部成功。 */
@@ -101,13 +105,17 @@ class NodesActivity : ComponentActivity() {
         if (nodes.isNotEmpty()) {
             profile = Store.update(this) { p ->
                 p.copy(nodes = p.nodes + nodes, selectedId = p.selectedId ?: nodes.first().id)
-            }
+            } ?: return "保存失败，节点没有导入，请重试"
         }
         return when {
             errors.isEmpty() -> null
             nodes.isEmpty() -> errors.joinToString("\n")
             else -> "已导入 ${nodes.size} 个，${errors.size} 个失败：\n" + errors.joinToString("\n")
         }
+    }
+
+    private fun saveFailed() {
+        Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
     }
 
     private fun clipboardLinks(): String =

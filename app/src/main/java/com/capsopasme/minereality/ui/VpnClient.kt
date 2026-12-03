@@ -5,9 +5,11 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.Handler
+import android.os.SystemClock
+import android.util.Log
 import com.capsopasme.minereality.IVpnCallback
 import com.capsopasme.minereality.IVpnService
 import com.capsopasme.minereality.vpn.MineVpnService
@@ -32,6 +34,15 @@ class VpnClient(
     private val main = Handler(Looper.getMainLooper())
     private var service: IVpnService? = null
     private var bound = false
+
+    /** 最近一次发出"开"的时刻（elapsedRealtime）。 */
+    var lastStartAt = 0L
+        private set
+
+    /** 刚发出"开"时服务可能还没登记：过一会儿再确认一次是否真的没在运行。 */
+    private val recheck = Runnable {
+        if (bound && service == null && !serviceRunning()) onChange(STOPPED)
+    }
 
     private val callback = object : IVpnCallback.Stub() {
         override fun onStateChanged(state: Int, error: String?, node: String?, connectedAt: Long) {
@@ -76,7 +87,14 @@ class VpnClient(
 
     fun bind() {
         if (bound) return
-        if (!serviceRunning()) onChange(STOPPED)
+        if (!serviceRunning()) {
+            // 刚发出"开"（例如磁贴冷启动主页并自动连接）：此刻不把界面上的"连接中"打回去，稍后再确认
+            if (SystemClock.elapsedRealtime() - lastStartAt < START_GRACE_MS) {
+                main.postDelayed(recheck, START_GRACE_MS)
+            } else {
+                onChange(STOPPED)
+            }
+        }
         bound = context.bindService(
             Intent(context, MineVpnService::class.java).setAction(VpnState.ACTION_BIND),
             connection,
@@ -85,6 +103,7 @@ class VpnClient(
     }
 
     fun unbind() {
+        main.removeCallbacks(recheck)
         if (!bound) return
         service?.let { runCatching { it.unregisterCallback(callback) } }
         service = null
@@ -92,10 +111,18 @@ class VpnClient(
         bound = false
     }
 
-    fun start() {
-        context.startForegroundService(
-            Intent(context, MineVpnService::class.java).setAction(VpnState.ACTION_START),
-        )
+    /** @return 系统拒绝启动时返回错误信息（例如界面已不在前台时的前台服务限制）。 */
+    fun start(): String? {
+        lastStartAt = SystemClock.elapsedRealtime()
+        return try {
+            context.startForegroundService(
+                Intent(context, MineVpnService::class.java).setAction(VpnState.ACTION_START),
+            )
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "start refused", e)
+            "系统拒绝启动 VPN 服务，请重试"
+        }
     }
 
     fun stop() {
@@ -103,7 +130,7 @@ class VpnClient(
         if (s != null) {
             runCatching { s.stop() }
         } else {
-            context.startService(Intent(context, MineVpnService::class.java).setAction(VpnState.ACTION_STOP))
+            runCatching { context.startService(Intent(context, MineVpnService::class.java).setAction(VpnState.ACTION_STOP)) }
         }
     }
 
@@ -127,6 +154,8 @@ class VpnClient(
     }
 
     private companion object {
+        const val TAG = "VpnClient"
+        const val START_GRACE_MS = 3000L
         val STOPPED = VpnSnapshot(VpnState.STOPPED, null, "", 0L)
     }
 }

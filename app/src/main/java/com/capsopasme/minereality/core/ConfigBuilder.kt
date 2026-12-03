@@ -2,6 +2,7 @@ package com.capsopasme.minereality.core
 
 import com.capsopasme.minereality.data.Node
 import com.capsopasme.minereality.data.Settings
+import com.capsopasme.minereality.data.VlessLink
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -89,7 +90,8 @@ object ConfigBuilder {
     }
 
     private fun vless(node: Node, settings: Settings): JSONObject {
-        val reality = JSONObject().put("enabled", true).put("public_key", node.publicKey)
+        // 旧版本导入时可能存成了标准 Base64：生成配置时也统一一次，已导入的节点不必重新导入
+        val reality = JSONObject().put("enabled", true).put("public_key", VlessLink.normalizePublicKey(node.publicKey))
         if (node.shortId.isNotEmpty()) reality.put("short_id", node.shortId)
         val tls = JSONObject()
             .put("enabled", true)

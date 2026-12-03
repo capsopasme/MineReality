@@ -68,6 +68,7 @@ import com.capsopasme.minereality.BuildConfig
 import com.capsopasme.minereality.data.Profile
 import com.capsopasme.minereality.data.Store
 import com.capsopasme.minereality.vpn.KillSwitch
+import com.capsopasme.minereality.vpn.VpnNetworks
 import com.capsopasme.minereality.vpn.VpnState
 import kotlinx.coroutines.delay
 
@@ -90,7 +91,7 @@ class MainActivity : ComponentActivity() {
 
     private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (VpnService.prepare(this) == null) {
-            client.start()
+            startVpn()
         } else {
             localError = "未授予 VPN 权限"
         }
@@ -103,7 +104,13 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         client = VpnClient(applicationContext) { s ->
-            snapshot = s
+            // 服务报告已连接、系统里却没有本应用的 VPN 网络：和磁贴一样显示"未连接"，
+            // 点开关会发"开"，由服务原地重连
+            snapshot = if (s.state == VpnState.STARTED && !VpnNetworks.ownVpnUp(this)) {
+                s.copy(state = VpnState.STOPPED, error = "VPN 网络已丢失，请重新连接", connectedAt = 0L)
+            } else {
+                s
+            }
             if (s.state != VpnState.STOPPED) localError = null
             killSwitchActive = KillSwitch.isActive(this)
         }
@@ -130,13 +137,15 @@ class MainActivity : ComponentActivity() {
 
     /**
      * 启动失败往往在绑定完成之前就结束了，错误信息靠这条应用内广播补上。
-     * 已经绑上服务时以 AIDL 回调为准：广播是异步的，快速"断开→重连"时上一次的 STOPPED
-     * 可能晚于新一次的 STARTING/STARTED 到达，不能用它覆盖。
+     * 广播是异步的，快速"断开→重连"时上一次的 STOPPED 可能晚于新一次连接到达，不能用它覆盖：
+     * - 已经绑上服务时以 AIDL 回调为准；
+     * - 还没绑上（新服务正在启动）时，比最近一次"开"更早发生的停止一律丢弃。
      */
     private val stoppedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             killSwitchActive = KillSwitch.isActive(this@MainActivity)
             if (client.isConnected) return
+            if (intent.getLongExtra(VpnState.EXTRA_AT, Long.MAX_VALUE) < client.lastStartAt) return
             snapshot = VpnSnapshot(VpnState.STOPPED, intent.getStringExtra(VpnState.EXTRA_ERROR), snapshot.node, 0L)
         }
     }
@@ -219,8 +228,14 @@ class MainActivity : ComponentActivity() {
             snapshot = snapshot.copy(state = VpnState.STOPPED)
             vpnPermission.launch(intent)
         } else {
-            client.start()
+            startVpn()
         }
+    }
+
+    private fun startVpn() {
+        val error = client.start() ?: return
+        snapshot = snapshot.copy(state = VpnState.STOPPED)
+        localError = error
     }
 
     /** VPN 意外退出后残留的断网保护：手动解除，白名单应用恢复直连。 */
