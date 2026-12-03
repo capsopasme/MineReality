@@ -39,8 +39,10 @@ class ControlReceiver : BroadcastReceiver() {
     }
 
     private fun turnOn(app: Context, call: Call) {
+        // 服务报告已连接、但系统里已没有本应用的 VPN 网络：和磁贴一样发"开"，由服务原地重连
+        val reconnecting = VpnStatus.state == VpnState.STARTED && !VpnNetworks.ownVpnUp(app)
         when (VpnStatus.state) {
-            VpnState.STARTED -> return call.finish(RESULT_OK)
+            VpnState.STARTED -> if (!reconnecting) return call.finish(RESULT_OK)
             // 已在连接中：连上算成功，退回未连接算失败（不要干等到超时）
             VpnState.STARTING -> return call.waitFor(ON_TIMEOUT_MS) { state ->
                 when (state) {
@@ -73,7 +75,8 @@ class ControlReceiver : BroadcastReceiver() {
         call.waitFor(ON_TIMEOUT_MS) { state ->
             if (state == VpnState.STARTING) sawStarting = true
             when {
-                state == VpnState.STARTED -> true
+                // 重连时一开始就是 STARTED：要等服务给出新状态，不能把旧的 STARTED 当成功
+                state == VpnState.STARTED -> !reconnecting || VpnStatus.version != since
                 state == VpnState.STOPPED && VpnStatus.version != since && (sawStarting || !expectStopFirst || VpnStatus.error != null) -> {
                     call.code = RESULT_FAILED
                     true

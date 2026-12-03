@@ -64,26 +64,39 @@ object KillSwitch {
      */
     fun apply(context: Context, uids: Set<Int>?, ownUid: Int, bypassLan: Boolean): Result {
         val script = buildString {
-            appendLine("iptables-restore -w --noflush <<'MR_EOF4' || exit 3")
+            appendLine("iptables-restore -w --noflush <<'MR_EOF4' || exit $CODE_PARTIAL")
             append(table(uids, ownUid, if (bypassLan) LAN4 else emptyList()))
             appendLine("MR_EOF4")
-            appendLine("ip6tables-restore -w --noflush <<'MR_EOF6' || exit 3")
+            appendLine("ip6tables-restore -w --noflush <<'MR_EOF6' || exit $CODE_PARTIAL")
             append(table(uids, ownUid, if (bypassLan) LAN6 else emptyList()))
             appendLine("MR_EOF6")
             // 跳转放在 OUTPUT 最前面且只有一条：先删光旧的再插入
             appendLine("for T in iptables ip6tables; do")
             appendLine("  while \$T -w -D OUTPUT -j $CHAIN 2>/dev/null; do :; done")
-            appendLine("  \$T -w -I OUTPUT 1 -j $CHAIN || exit 4")
+            appendLine("  \$T -w -I OUTPUT 1 -j $CHAIN || exit $CODE_JUMP")
             appendLine("done")
             appendLine("exit 0")
         }
         val (code, out) = su(script)
         if (code != 0) {
             Log.w(TAG, "apply failed ($code): $out")
-            // 半成品规则不留下（例如 IPv4 成功、IPv6 失败）。没有 root 时脚本根本没运行，不必再试一次。
-            if (code != CODE_NO_SU) su(REMOVE_SCRIPT)
-            marker(context).delete()
-            return Result(false, if (code == 3 || code == 4) "写入 iptables 规则失败" else rootError(code, out))
+            when (code) {
+                // 脚本跑了一半（例如 IPv4 成功、IPv6 失败）：立即回滚，不留半成品规则。脚本很快，不会久等。
+                CODE_PARTIAL, CODE_JUMP -> {
+                    su(REMOVE_SCRIPT)
+                    marker(context).delete()
+                }
+                // 超时：不知道执行到了哪一步。不在调用线程再等一轮（会把控制线程堵上 20 秒），
+                // 先按"规则可能存在"记下标记，后台回滚成功后再清除——即使回滚也失败，
+                // 手动断开时仍会按标记去移除，不会留下让白名单应用一直断网的孤儿规则。
+                CODE_TIMEOUT -> {
+                    writeMarker(context)
+                    Thread({ remove(context) }, "killswitch-rollback").apply { isDaemon = true }.start()
+                }
+                // 没有 root、被拒绝等：su 没有执行脚本，什么也没写入
+                else -> marker(context).delete()
+            }
+            return Result(false, if (code == CODE_PARTIAL || code == CODE_JUMP) "写入 iptables 规则失败" else rootError(code, out))
         }
         writeMarker(context)
         Log.i(TAG, "applied: ${uids?.size ?: "all"} uids, lan=$bypassLan")
@@ -149,6 +162,7 @@ object KillSwitch {
             appendLine("-A $BLOCK -p udp --dport 53 -j REJECT")
             appendLine("-A $BLOCK -p tcp --dport 53 -j REJECT")
             appendLine("-A $BLOCK -p tcp --dport 853 -j REJECT")
+            appendLine("-A $BLOCK -p udp --dport 853 -j REJECT") // DNS over QUIC
         }
         for (dst in lan) appendLine("-A $BLOCK -d $dst -j RETURN")
         appendLine("-A $BLOCK -j REJECT")
@@ -176,8 +190,13 @@ object KillSwitch {
         else -> "root 命令失败（$code）"
     }
 
+    /** 同一进程内的 su 串行执行：超时后的后台回滚不会和下一次写入交错。 */
+    private val suLock = Any()
+
     /** 以 root 执行脚本（经 stdin 传入，不出现在进程参数里）。返回退出码和合并后的输出。 */
-    private fun su(script: String): Pair<Int, String> {
+    private fun su(script: String): Pair<Int, String> = synchronized(suLock) { suLocked(script) }
+
+    private fun suLocked(script: String): Pair<Int, String> {
         val process = try {
             ProcessBuilder("su").redirectErrorStream(true).start()
         } catch (e: Exception) {
@@ -192,7 +211,12 @@ object KillSwitch {
                     synchronized(output) { output.append(text) }
                 }
             }, "su-output").apply { isDaemon = true; start() }
-            process.outputStream.use { it.write((script + "\n").toByteArray()) }
+            try {
+                process.outputStream.use { it.write((script + "\n").toByteArray()) }
+            } catch (e: java.io.IOException) {
+                // Broken pipe：su 没读脚本就退出了（例如被拒绝）。照常取退出码和输出，不要当成"没有 su"。
+                Log.w(TAG, "su exited before reading script", e)
+            }
             if (!process.waitFor(TIMEOUT_S, TimeUnit.SECONDS)) {
                 process.destroyForcibly()
                 return CODE_TIMEOUT to ""
@@ -216,4 +240,7 @@ object KillSwitch {
 
     private const val CODE_NO_SU = -1
     private const val CODE_TIMEOUT = -2
+    /** 脚本自己的退出码：iptables-restore 失败 / 插入 OUTPUT 跳转失败。 */
+    private const val CODE_PARTIAL = 3
+    private const val CODE_JUMP = 4
 }

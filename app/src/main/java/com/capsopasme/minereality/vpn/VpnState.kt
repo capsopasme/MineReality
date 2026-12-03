@@ -21,4 +21,7 @@ object VpnState {
      */
     const val ACTION_STOPPED = "com.capsopasme.minereality.STOPPED"
     const val EXTRA_ERROR = "error"
+
+    /** 停止发生的时刻（SystemClock.elapsedRealtime，跨进程可比）：界面据此丢弃比最近一次"连接"更早的停止广播。 */
+    const val EXTRA_AT = "at"
 }

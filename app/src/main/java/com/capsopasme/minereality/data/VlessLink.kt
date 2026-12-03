@@ -66,9 +66,10 @@ object VlessLink {
         val flow = q["flow"].orEmpty()
         if (flow != Node.FLOW) fail("flow=${flow.ifEmpty { "空" }}，只支持 ${Node.FLOW}")
 
-        val pbk = q["pbk"].orEmpty().trim()
+        // X25519 公钥 32 字节。sing-box 只认无填充的 base64url（43 个字符），
+        // 有些面板导出标准 Base64（+ / 和 = 填充）：先统一成 sing-box 认的写法再校验
+        val pbk = normalizePublicKey(q["pbk"].orEmpty())
         if (pbk.isEmpty()) fail("缺少 Reality 公钥 pbk")
-        // X25519 公钥 32 字节，base64url 编码为 43 个字符（可能带 = 填充）
         if (!PBK.matches(pbk)) fail("Reality 公钥 pbk 格式错误")
 
         val sni = q["sni"].orEmpty().trim().ifEmpty { q["serverName"].orEmpty().trim() }
@@ -114,5 +115,9 @@ object VlessLink {
 
     private fun fail(message: String): Nothing = throw InvalidLinkException(message)
 
-    private val PBK = Regex("""^[A-Za-z0-9_\-+/]{43}=?$""")
+    private val PBK = Regex("""^[A-Za-z0-9_-]{43}$""")
+
+    /** 标准 Base64 → 无填充 base64url。已经是 base64url 的原样返回。 */
+    fun normalizePublicKey(raw: String): String =
+        raw.trim().trimEnd('=').replace('+', '-').replace('/', '_')
 }

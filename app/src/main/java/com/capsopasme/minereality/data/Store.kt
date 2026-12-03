@@ -74,42 +74,44 @@ object Store {
 
     private fun file(context: Context) = AtomicFile(File(context.filesDir, FILE))
 
-    fun load(context: Context): Profile {
-        synchronized(lock) {
-            return readOrNull(context) ?: Profile()
-        }
+    /** 读取结果：正常、文件损坏（附原始内容）、I/O 错误（可能是瞬时的）。 */
+    private sealed interface Read {
+        data class Ok(val profile: Profile) : Read
+        class Corrupt(val raw: String) : Read
+        object IoError : Read
     }
 
     /**
-     * @return null 表示文件存在但读不出来（损坏或 I/O 错误）。没有文件时返回空配置。
-     * 读不出来时把原文件另存一份，方便找回。
+     * 只读调用方（磁贴、VPN 进程、页面初始化）：读不出来时按空配置处理，不写盘。
+     * 损坏的文件原样留着，等下一次 [update] 另存备份后再替换。
      */
-    private fun readOrNull(context: Context): Profile? {
-        val f = file(context)
+    fun load(context: Context): Profile = synchronized(lock) {
+        (read(context) as? Read.Ok)?.profile ?: Profile()
+    }
+
+    private fun read(context: Context): Read {
         val text = try {
-            f.readFully().decodeToString()
+            file(context).readFully().decodeToString()
         } catch (ignored: java.io.FileNotFoundException) {
-            return Profile()
+            return Read.Ok(Profile())
         } catch (e: java.io.IOException) {
             android.util.Log.w(TAG, "read failed", e)
-            return null
+            return Read.IoError
         }
         return try {
             val o = JSONObject(text)
             val arr = o.optJSONArray("nodes") ?: JSONArray()
             val nodes = (0 until arr.length()).mapNotNull { runCatching { Node.fromJson(arr.getJSONObject(it)) }.getOrNull() }
-            Profile(
-                nodes = nodes,
-                selectedId = o.optString("selected").ifEmpty { null },
-                settings = Settings.fromJson(o.optJSONObject("settings")),
+            Read.Ok(
+                Profile(
+                    nodes = nodes,
+                    selectedId = o.optString("selected").ifEmpty { null },
+                    settings = Settings.fromJson(o.optJSONObject("settings")),
+                ),
             )
         } catch (e: Exception) {
             android.util.Log.w(TAG, "profile corrupt", e)
-            runCatching {
-                val bad = File(context.filesDir, "$FILE.bad")
-                if (!bad.exists()) bad.writeText(text)
-            }
-            null
+            Read.Corrupt(text)
         }
     }
 
@@ -131,13 +133,34 @@ object Store {
     }
 
     /**
-     * 读-改-写在同一把锁内完成。读不出现有配置时不写入：
-     * 以前会拿空配置改完再保存，一次读失败就会清空全部节点和设置。
+     * 读-改-写在同一把锁内完成。
+     * - 文件损坏：先把原内容另存为 `profile.json.<时间>.bad`，再在空配置上修改并写入。
+     *   不能拒绝写入，否则损坏之后导入节点、改设置会永远静默失效。
+     * - I/O 错误：重试一次，仍失败返回 null，什么都不写。调用方据此保持原样并提示，
+     *   不能拿空配置当结果（例如删节点时会误判"节点删光了"而断开 VPN）。
      */
-    fun update(context: Context, transform: (Profile) -> Profile): Profile = synchronized(lock) {
-        val current = readOrNull(context) ?: return Profile()
+    fun update(context: Context, transform: (Profile) -> Profile): Profile? = synchronized(lock) {
+        var r = read(context)
+        if (r is Read.IoError) r = read(context)
+        val current = when (r) {
+            is Read.Ok -> r.profile
+            is Read.Corrupt -> {
+                if (!backup(context, r.raw)) return null
+                Profile()
+            }
+            Read.IoError -> return null
+        }
         val next = transform(current)
-        save(context, next)
+        try {
+            save(context, next)
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "save failed", e)
+            return null
+        }
         next
     }
+
+    private fun backup(context: Context, raw: String): Boolean = runCatching {
+        File(context.filesDir, "$FILE.${System.currentTimeMillis()}.bad").writeText(raw)
+    }.onFailure { android.util.Log.w(TAG, "backup failed", it) }.isSuccess
 }
