@@ -69,10 +69,14 @@ class NodesActivity : ComponentActivity() {
         super.onStop()
     }
 
+    /*
+     * 不按 vpnState 判断要不要通知服务：刚进入页面时绑定还没完成，vpnState 仍是初始的 STOPPED，
+     * 这时切换/删除会被漏掉。服务在没连接时会忽略重载，所以直接发。
+     */
     private fun select(node: Node) {
         if (node.id == profile.selected?.id) return
         profile = Store.update(this) { it.copy(selectedId = node.id) }
-        if (vpnState == VpnState.STARTED) client.reload()
+        client.reload()
     }
 
     private fun delete(node: Node) {
@@ -81,8 +85,13 @@ class NodesActivity : ComponentActivity() {
             val rest = p.nodes.filterNot { it.id == node.id }
             p.copy(nodes = rest, selectedId = if (wasSelected) rest.firstOrNull()?.id else p.selectedId)
         }
-        if (wasSelected && vpnState == VpnState.STARTED) {
-            if (profile.selected != null) client.reload() else client.stop()
+        if (wasSelected) {
+            if (profile.selected != null) {
+                client.reload()
+            } else {
+                // 节点删光了：服务在运行就断开（没运行时不发，免得顺带解除残留的断网保护）
+                client.stopIfRunning()
+            }
         }
     }
 

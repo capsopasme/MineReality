@@ -80,7 +80,10 @@ class NetworkMonitor(context: Context) {
     /** 在服务控制线程调用；先同步取一次当前网络，保证内核启动时立即拿到默认接口。 */
     fun start() {
         if (registered) return
-        defaultNetwork = connectivity.activeNetwork
+        // 此时自己的 TUN 还没建立，但若有别的 VPN 刚被接管还没拆除，activeNetwork 会是它：不能当成底层网络
+        defaultNetwork = connectivity.activeNetwork?.takeUnless { n ->
+            connectivity.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != false
+        }
         connectivity.registerBestMatchingNetworkCallback(request, callback, handler)
         registered = true
     }

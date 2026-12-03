@@ -9,6 +9,9 @@ object VpnState {
     const val ACTION_START = "com.capsopasme.minereality.START"
     const val ACTION_STOP = "com.capsopasme.minereality.STOP"
 
+    /** 界面没绑上服务时（刚打开或已解绑）用它让运行中的服务重新读配置。 */
+    const val ACTION_RELOAD = "com.capsopasme.minereality.RELOAD"
+
     /** 界面/磁贴绑定状态接口用的 action，与系统绑定 VpnService 的 action 区分开。 */
     const val ACTION_BIND = "com.capsopasme.minereality.BIND"
 

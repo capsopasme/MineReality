@@ -68,6 +68,7 @@ data class Profile(
  * 用 AtomicFile 保证跨进程读到的永远是完整文件。
  */
 object Store {
+    private const val TAG = "Store"
     private const val FILE = "profile.json"
     private val lock = Any()
 
@@ -75,16 +76,23 @@ object Store {
 
     fun load(context: Context): Profile {
         synchronized(lock) {
-            return read(context)
+            return readOrNull(context) ?: Profile()
         }
     }
 
-    private fun read(context: Context): Profile {
+    /**
+     * @return null 表示文件存在但读不出来（损坏或 I/O 错误）。没有文件时返回空配置。
+     * 读不出来时把原文件另存一份，方便找回。
+     */
+    private fun readOrNull(context: Context): Profile? {
         val f = file(context)
         val text = try {
             f.readFully().decodeToString()
         } catch (ignored: java.io.FileNotFoundException) {
             return Profile()
+        } catch (e: java.io.IOException) {
+            android.util.Log.w(TAG, "read failed", e)
+            return null
         }
         return try {
             val o = JSONObject(text)
@@ -95,8 +103,13 @@ object Store {
                 selectedId = o.optString("selected").ifEmpty { null },
                 settings = Settings.fromJson(o.optJSONObject("settings")),
             )
-        } catch (ignored: Exception) {
-            Profile()
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "profile corrupt", e)
+            runCatching {
+                val bad = File(context.filesDir, "$FILE.bad")
+                if (!bad.exists()) bad.writeText(text)
+            }
+            null
         }
     }
 
@@ -117,9 +130,14 @@ object Store {
         }
     }
 
-    inline fun update(context: Context, transform: (Profile) -> Profile): Profile {
-        val next = transform(load(context))
+    /**
+     * 读-改-写在同一把锁内完成。读不出现有配置时不写入：
+     * 以前会拿空配置改完再保存，一次读失败就会清空全部节点和设置。
+     */
+    fun update(context: Context, transform: (Profile) -> Profile): Profile = synchronized(lock) {
+        val current = readOrNull(context) ?: return Profile()
+        val next = transform(current)
         save(context, next)
-        return next
+        next
     }
 }

@@ -28,10 +28,16 @@ object VlessLink {
 
     fun parse(link: String): Node {
         if (!link.startsWith("vless://", ignoreCase = true)) fail("不是 vless:// 链接")
+        // 备注（# 之后）常含未编码的空格、| [ ] 等字符，java.net.URI 会整条拒绝：先切下来单独解码
+        val trimmed = link.trim()
+        val hash = trimmed.indexOf('#')
+        val body = if (hash < 0) trimmed else trimmed.substring(0, hash)
+        val fragment = if (hash < 0) null else trimmed.substring(hash + 1)
         val uri = try {
-            URI(link.trim())
-        } catch (e: Exception) {
-            fail("链接格式错误：${e.message}")
+            URI(body)
+        } catch (e: java.net.URISyntaxException) {
+            // 不带 e.message：其中包含整条链接（UUID 等），会显示在界面上
+            fail("链接格式错误：${e.reason}")
         }
 
         val uuid = uri.rawUserInfo?.let(::decode)?.trim().orEmpty()
@@ -62,18 +68,21 @@ object VlessLink {
 
         val pbk = q["pbk"].orEmpty().trim()
         if (pbk.isEmpty()) fail("缺少 Reality 公钥 pbk")
+        // X25519 公钥 32 字节，base64url 编码为 43 个字符（可能带 = 填充）
+        if (!PBK.matches(pbk)) fail("Reality 公钥 pbk 格式错误")
 
         val sni = q["sni"].orEmpty().trim().ifEmpty { q["serverName"].orEmpty().trim() }
         if (sni.isEmpty()) fail("缺少 SNI")
 
         val sid = q["sid"].orEmpty().trim()
-        if (sid.length > 16 || !sid.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) {
+        // 十六进制、按字节对齐（偶数位）、最多 8 字节
+        if (sid.length > 16 || sid.length % 2 != 0 || !sid.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) {
             fail("short id 格式错误")
         }
 
         val fp = Node.normalizeFingerprint(q["fp"])
 
-        val name = uri.rawFragment?.let(::decode)?.trim().orEmpty()
+        val name = fragment?.let(::decode)?.trim().orEmpty()
             .ifEmpty { if (host.contains(':')) "[$host]:$port" else "$host:$port" }
 
         return Node(
@@ -104,4 +113,6 @@ object VlessLink {
     }
 
     private fun fail(message: String): Nothing = throw InvalidLinkException(message)
+
+    private val PBK = Regex("""^[A-Za-z0-9_\-+/]{43}=?$""")
 }

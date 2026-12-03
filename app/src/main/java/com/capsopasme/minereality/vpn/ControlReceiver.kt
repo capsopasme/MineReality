@@ -41,11 +41,23 @@ class ControlReceiver : BroadcastReceiver() {
     private fun turnOn(app: Context, call: Call) {
         when (VpnStatus.state) {
             VpnState.STARTED -> return call.finish(RESULT_OK)
-            VpnState.STARTING -> return call.waitFor(ON_TIMEOUT_MS) { it == VpnState.STARTED }
+            // 已在连接中：连上算成功，退回未连接算失败（不要干等到超时）
+            VpnState.STARTING -> return call.waitFor(ON_TIMEOUT_MS) { state ->
+                when (state) {
+                    VpnState.STARTED -> true
+                    VpnState.STOPPED -> {
+                        call.code = RESULT_FAILED
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
         if (Store.load(app).selected == null) return call.finish(RESULT_NO_NODE)
         if (VpnService.prepare(app) != null) return call.finish(RESULT_NOT_AUTHORIZED)
         val since = VpnStatus.version
+        // 正在断开时收到"开"：服务会先断开再连接，中间那一次 STOPPED 不算失败。
+        val expectStopFirst = VpnStatus.state == VpnState.STOPPING
         try {
             app.startForegroundService(Intent(app, MineVpnService::class.java).setAction(VpnState.ACTION_START))
         } catch (e: ForegroundServiceStartNotAllowedException) {
@@ -55,13 +67,14 @@ class ControlReceiver : BroadcastReceiver() {
             Log.w(TAG, "start failed", e)
             return call.finish(RESULT_FAILED, e.message ?: e.javaClass.simpleName)
         }
-        // 正在断开时收到"开"：服务会先断开再连接，中间那次 STOPPED 不算失败。
+        // 除此之外，命令发出后出现的 STOPPED 都是失败（启动失败，或连接中途被"关"取消），
+        // 即使没赶上看到 STARTING 那一帧、也没有错误信息，也立即返回而不是等到超时。
         var sawStarting = false
         call.waitFor(ON_TIMEOUT_MS) { state ->
             if (state == VpnState.STARTING) sawStarting = true
             when {
                 state == VpnState.STARTED -> true
-                state == VpnState.STOPPED && VpnStatus.version != since && (sawStarting || VpnStatus.error != null) -> {
+                state == VpnState.STOPPED && VpnStatus.version != since && (sawStarting || !expectStopFirst || VpnStatus.error != null) -> {
                     call.code = RESULT_FAILED
                     true
                 }
@@ -74,10 +87,15 @@ class ControlReceiver : BroadcastReceiver() {
         if (VpnStatus.state == VpnState.STOPPED) {
             if (!KillSwitch.isActive(app)) return call.finish(RESULT_OK)
             // VPN 意外退出后残留的断网保护：服务没在运行，不能从后台启动它，这里直接解除。
+            // su 最长 10 秒，接近广播的 ANR 时限：先挂一个超时，到点先回复，规则照常在后台移除。
+            call.armTimeout(OFF_TIMEOUT_MS)
             val main = Handler(Looper.getMainLooper())
             Thread({
                 val r = KillSwitch.remove(app)
-                main.post { if (r.ok) call.finish(RESULT_OK) else call.finish(RESULT_FAILED, r.message) }
+                main.post {
+                    VpnStatus.notifyListeners() // 控制中心开着时，磁贴的"断网保护中"立即消失
+                    if (r.ok) call.finish(RESULT_OK) else call.finish(RESULT_FAILED, r.message)
+                }
             }, "killswitch-lift").start()
             return
         }
@@ -102,12 +120,16 @@ class ControlReceiver : BroadcastReceiver() {
 
         fun waitFor(timeoutMs: Long, reached: (Int) -> Boolean) {
             val l = Runnable { if (reached(VpnStatus.state)) finish(code) }
-            val t = Runnable { finish(RESULT_TIMEOUT) }
             listener = l
-            timeout = t
             VpnStatus.addListener(l)
-            main.postDelayed(t, timeoutMs)
+            armTimeout(timeoutMs)
             l.run() // 状态可能在注册之前就已经变了
+        }
+
+        fun armTimeout(timeoutMs: Long) {
+            val t = Runnable { finish(RESULT_TIMEOUT) }
+            timeout = t
+            main.postDelayed(t, timeoutMs)
         }
 
         fun finish(resultCode: Int, error: String? = null) {

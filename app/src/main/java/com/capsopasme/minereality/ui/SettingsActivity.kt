@@ -47,6 +47,7 @@ class SettingsActivity : ComponentActivity() {
     private var strictPrivateDns by mutableStateOf<String?>(null)
     private var killSwitchBusy by mutableStateOf(false)
     private var killSwitchMessage by mutableStateOf<String?>(null)
+    private var pageResumed = false
     private lateinit var client: VpnClient
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -65,6 +66,7 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        pageResumed = true
         // 从系统设置返回时刷新状态
         ignoringBattery = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         strictPrivateDns = detectStrictPrivateDns()
@@ -72,6 +74,7 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        pageResumed = false
         if (settings != initial) {
             initial = settings
             client.reload()
@@ -113,6 +116,11 @@ class SettingsActivity : ComponentActivity() {
                     // 连接中时离开本页会重载，按新设置写入或移除规则
                     update { it.copy(killSwitch = on) }
                     if (!r.ok) killSwitchMessage = r.message
+                    // root 检查最长 10 秒：结果回来时用户可能已经离开本页（onPause 那次重载已经过去），这里补上
+                    if (!pageResumed && settings != initial) {
+                        initial = settings
+                        client.reload()
+                    }
                 }
             }
         }, "killswitch-toggle").start()
@@ -144,18 +152,18 @@ class SettingsActivity : ComponentActivity() {
         }
     }
 
-    private fun readLog(): String {
-        val f = BoxFiles.logFile(this)
-        if (!f.exists()) return "（暂无日志）"
-        return RandomAccessFile(f, "r").use { raf ->
+    /** VPN 进程随时可能删除并重建日志（新连接、换节点），读失败按"暂无日志"处理。 */
+    private fun readLog(): String = runCatching {
+        RandomAccessFile(BoxFiles.logFile(this), "r").use { raf ->
             val len = raf.length()
             val start = (len - 64 * 1024).coerceAtLeast(0)
             raf.seek(start)
             val bytes = ByteArray((len - start).toInt())
             raf.readFully(bytes)
+            // 从中间截取时丢掉第一行（可能是半行，也可能截断了多字节字符）
             bytes.decodeToString().let { if (start > 0) it.substringAfter('\n') else it }
-        }.ifBlank { "（暂无日志）" }
-    }
+        }
+    }.getOrDefault("").ifBlank { "（暂无日志）" }
 
     /**
      * 复制出去的日志会进入输入法和系统的剪贴板历史，甚至被同步到其他设备：
@@ -173,6 +181,7 @@ class SettingsActivity : ComponentActivity() {
                 add(n.uuid to "<uuid>")
                 add(n.publicKey to "<pbk>")
                 add(n.server to "<server>")
+                add(n.sni to "<sni>")
                 if (n.shortId.length >= 4) add(n.shortId to "<sid>")
             }
         }.filter { it.first.isNotBlank() }.sortedByDescending { it.first.length }
@@ -225,7 +234,7 @@ class SettingsActivity : ComponentActivity() {
                 Hairline(inset = 0.dp)
                 SwitchRow(
                     "断网保护（需要 root）",
-                    if (killSwitchBusy) "正在检查 root…" else "VPN 意外断开时白名单应用断网，不会用真实 IP 直连；手动断开时自动解除",
+                    if (killSwitchBusy) "正在检查 root…" else "VPN 意外断开时白名单应用断网，不会用真实 IP 直连；手动断开时自动解除。同时禁止白名单外的应用借 VPN 网卡走代理",
                     settings.killSwitch,
                 ) { v -> setKillSwitch(v) }
                 Hairline(inset = 0.dp)

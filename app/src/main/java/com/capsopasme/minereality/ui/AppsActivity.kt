@@ -192,7 +192,7 @@ class AppsActivity : ComponentActivity() {
             val visible = all.asSequence()
                 .filter { !onlySelected || it.packageName in chosen }
                 .filter { showSystem || !it.system || it.packageName in chosen }
-                .filter { q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.contains(q) }
+                .filter { q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.contains(q, ignoreCase = true) }
                 // 已选的排在前面
                 .sortedByDescending { it.packageName in chosen }
                 .toList()
@@ -232,7 +232,7 @@ class AppsActivity : ComponentActivity() {
                 Text(
                     "只有勾选的应用走代理，其余应用完全不经过 VPN，由系统内核直接分流。\n\n" +
                         "· 双开应用不受影响，需要的话在双开空间里单独处理\n" +
-                        "· 系统下载管理器（com.android.providers.downloads）需单独勾选\n" +
+                        "· 系统下载管理器需单独勾选（与媒体存储共用 UID，会一起走代理）\n" +
                         "· 需要 Google 推送请勾选 Google Play 服务\n" +
                         "· 系统共享 UID 的组件不可选择",
                     style = Type.caption,
@@ -294,7 +294,9 @@ class AppsActivity : ComponentActivity() {
     companion object {
         private val BLOCKED_SHARED_UIDS = setOf(
             "android.uid.system", "android.uid.phone", "android.uid.bluetooth",
-            "android.uid.nfc", "android.uid.shell", "android.media", "android.uid.networkstack",
+            "android.uid.nfc", "android.uid.shell", "android.uid.networkstack",
         )
+        // 不屏蔽 android.media：系统下载管理器（com.android.providers.downloads）就在这个共享 UID 里，
+        // 用户可能需要它走代理；同 UID 的媒体存储会一起进 VPN，列表里已标注"共享 UID"。
     }
 }
