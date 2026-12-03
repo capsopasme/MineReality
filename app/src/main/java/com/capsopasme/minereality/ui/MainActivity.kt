@@ -8,6 +8,8 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
@@ -83,11 +85,22 @@ class MainActivity : ComponentActivity() {
     private var localError by mutableStateOf<String?>(null)
     private var profile by mutableStateOf(Profile())
     private var onScreen by mutableStateOf(false)
-    /** 断网保护规则当前是否在内核里生效。 */
+    /** 断网保护规则可能在内核里（VPN 停止时即"断网保护中"）。 */
     private var killSwitchActive by mutableStateOf(false)
+    /** 断网保护规则确认已完整生效（连接中为 false 时提示"未生效"）。 */
+    private var killSwitchConfirmed by mutableStateOf(false)
     private var lifting by mutableStateOf(false)
 
     private lateinit var client: VpnClient
+    private val ui = Handler(Looper.getMainLooper())
+    /** 服务最近一次报告的原始状态。 */
+    private var serviceSnapshot = VpnSnapshot(VpnState.STOPPED, null, "", 0L)
+    private val networkRecheck = Runnable {
+        val s = serviceSnapshot
+        if (s.state == VpnState.STARTED && snapshot.state == VpnState.STARTED && !VpnNetworks.ownVpnUp(this)) {
+            snapshot = s.copy(state = VpnState.STOPPED, error = "VPN 网络已丢失，请重新连接", connectedAt = 0L)
+        }
+    }
 
     private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (VpnService.prepare(this) == null) {
@@ -104,15 +117,16 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         client = VpnClient(applicationContext) { s ->
-            // 服务报告已连接、系统里却没有本应用的 VPN 网络：和磁贴一样显示"未连接"，
-            // 点开关会发"开"，由服务原地重连
-            snapshot = if (s.state == VpnState.STARTED && !VpnNetworks.ownVpnUp(this)) {
-                s.copy(state = VpnState.STOPPED, error = "VPN 网络已丢失，请重新连接", connectedAt = 0L)
-            } else {
-                s
+            serviceSnapshot = s
+            snapshot = s
+            // 服务报告已连接、系统里却没有本应用的 VPN 网络：和磁贴一样显示"未连接"，点开关由服务原地重连。
+            // 但不在回调当下判定（网络可能还在登记中），宽限期后再核对一次。
+            ui.removeCallbacks(networkRecheck)
+            if (s.state == VpnState.STARTED && !VpnNetworks.ownVpnUp(this)) {
+                ui.postDelayed(networkRecheck, VpnNetworks.GRACE_MS)
             }
             if (s.state != VpnState.STOPPED) localError = null
-            killSwitchActive = KillSwitch.isActive(this)
+            refreshKillSwitch()
         }
         profile = Store.load(this)
         handleIntent(intent)
@@ -124,6 +138,7 @@ class MainActivity : ComponentActivity() {
                     profile = profile,
                     visible = onScreen,
                     killSwitchActive = killSwitchActive,
+                    killSwitchConfirmed = killSwitchConfirmed,
                     lifting = lifting,
                     onLiftKillSwitch = ::liftKillSwitch,
                     onToggle = ::toggle,
@@ -143,7 +158,7 @@ class MainActivity : ComponentActivity() {
      */
     private val stoppedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            killSwitchActive = KillSwitch.isActive(this@MainActivity)
+            refreshKillSwitch()
             if (client.isConnected) return
             if (intent.getLongExtra(VpnState.EXTRA_AT, Long.MAX_VALUE) < client.lastStartAt) return
             snapshot = VpnSnapshot(VpnState.STOPPED, intent.getStringExtra(VpnState.EXTRA_ERROR), snapshot.node, 0L)
@@ -179,13 +194,14 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         onScreen = true
         profile = Store.load(this)
-        killSwitchActive = KillSwitch.isActive(this)
+        refreshKillSwitch()
         registerReceiver(stoppedReceiver, IntentFilter(VpnState.ACTION_STOPPED), RECEIVER_NOT_EXPORTED)
         client.bind()
     }
 
     override fun onStop() {
         onScreen = false
+        ui.removeCallbacks(networkRecheck)
         client.unbind()
         unregisterReceiver(stoppedReceiver)
         super.onStop()
@@ -238,6 +254,11 @@ class MainActivity : ComponentActivity() {
         localError = error
     }
 
+    private fun refreshKillSwitch() {
+        killSwitchActive = KillSwitch.isActive(this)
+        killSwitchConfirmed = KillSwitch.isConfirmed(this)
+    }
+
     /** VPN 意外退出后残留的断网保护：手动解除，白名单应用恢复直连。 */
     private fun liftKillSwitch() {
         if (lifting) return
@@ -246,7 +267,7 @@ class MainActivity : ComponentActivity() {
             val r = KillSwitch.remove(applicationContext)
             runOnUiThread {
                 lifting = false
-                killSwitchActive = KillSwitch.isActive(this)
+                refreshKillSwitch()
                 if (!r.ok) localError = r.message
             }
         }, "killswitch-lift").start()
@@ -268,6 +289,7 @@ private fun MainScreen(
     profile: Profile,
     visible: Boolean,
     killSwitchActive: Boolean,
+    killSwitchConfirmed: Boolean,
     lifting: Boolean,
     onLiftKillSwitch: () -> Unit,
     onToggle: () -> Unit,
@@ -359,7 +381,7 @@ private fun MainScreen(
                 }
                 !error.isNullOrBlank() ->
                     Text(error, style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                state == VpnState.STARTED && profile.settings.killSwitch && !killSwitchActive ->
+                state == VpnState.STARTED && profile.settings.killSwitch && !killSwitchConfirmed ->
                     Text("断网保护未生效：检查 KernelSU 是否授予 root", style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2)
             }
         }

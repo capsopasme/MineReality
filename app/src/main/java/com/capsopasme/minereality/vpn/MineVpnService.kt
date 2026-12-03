@@ -217,6 +217,8 @@ class MineVpnService : VpnService() {
             registerIdleReceiver()
             // tun 已建立，再写断网保护规则（先于 STARTED，界面收到状态时能读到规则是否生效）
             syncKillSwitch(profile.settings)
+            // 等系统登记好 VPN 网络再报告：否则界面/磁贴马上去查会看不到它，误判"VPN 网络已丢失"
+            if (!VpnNetworks.awaitOwnVpn(this)) Log.w(TAG, "VPN network not visible after start")
             connectedAt = android.os.SystemClock.elapsedRealtime()
             setState(VpnState.STARTED, null)
             notification.update(connectedNotification())
@@ -240,6 +242,8 @@ class MineVpnService : VpnService() {
             nodeName = node.name
             // 白名单、局域网开关或断网保护开关可能变了
             syncKillSwitch(profile.settings)
+            // 重建 tun 时系统可能换一个新的 VPN 网络，同样等它登记好
+            if (!VpnNetworks.awaitOwnVpn(this)) Log.w(TAG, "VPN network not visible after reload")
             notification.update(connectedNotification())
             setState(VpnState.STARTED, null)
         } catch (e: Throwable) {
