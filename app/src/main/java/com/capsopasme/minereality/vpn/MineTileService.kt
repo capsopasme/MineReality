@@ -37,6 +37,8 @@ class MineTileService : TileService() {
         refresh()
     }
     private val pendingExpired = Runnable { refresh() }
+    /** 刚变成"已连接"的宽限期结束时再核对一次 VPN 网络。 */
+    private val graceEnded = Runnable { refresh() }
     private var hasNode = true
     private var killSwitchActive = false
 
@@ -67,6 +69,7 @@ class MineTileService : TileService() {
     override fun onStopListening() {
         VpnStatus.removeListener(listener)
         main.removeCallbacks(pendingExpired)
+        main.removeCallbacks(graceEnded)
         super.onStopListening()
     }
 
@@ -126,10 +129,13 @@ class MineTileService : TileService() {
             return p
         }
         pendingState = null
-        val s = VpnStatus.state
-        // 服务说已连接、系统里却没有本应用的 VPN 网络：显示"未连接"，点击会让服务原地重连
-        if (s == VpnState.STARTED && !VpnNetworks.ownVpnUp(this)) return VpnState.STOPPED
-        return s
+        // 服务说已连接、系统里却没有本应用的 VPN 网络：显示"未连接"，点击会让服务原地重连。
+        // 状态刚变化时网络可能还没登记完，先按服务的状态显示，宽限期结束再核对一次。
+        if (VpnStatus.state == VpnState.STARTED && VpnStatus.inGrace()) {
+            main.removeCallbacks(graceEnded)
+            main.postDelayed(graceEnded, VpnNetworks.GRACE_MS)
+        }
+        return VpnStatus.effectiveState(this)
     }
 
     private fun refresh() {

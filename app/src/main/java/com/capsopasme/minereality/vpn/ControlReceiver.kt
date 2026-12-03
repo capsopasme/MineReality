@@ -40,7 +40,7 @@ class ControlReceiver : BroadcastReceiver() {
 
     private fun turnOn(app: Context, call: Call) {
         // 服务报告已连接、但系统里已没有本应用的 VPN 网络：和磁贴一样发"开"，由服务原地重连
-        val reconnecting = VpnStatus.state == VpnState.STARTED && !VpnNetworks.ownVpnUp(app)
+        val reconnecting = VpnStatus.networkLost(app)
         when (VpnStatus.state) {
             VpnState.STARTED -> if (!reconnecting) return call.finish(RESULT_OK)
             // 已在连接中：连上算成功，退回未连接算失败（不要干等到超时）
@@ -141,7 +141,7 @@ class ControlReceiver : BroadcastReceiver() {
             listener?.let { VpnStatus.removeListener(it) }
             timeout?.let { main.removeCallbacks(it) }
             val data = JSONObject()
-                .put("state", stateName(VpnStatus.state))
+                .put("state", stateName(VpnStatus.effectiveState(app))) // 与磁贴一致
                 .put("node", VpnStatus.nodeName)
                 .put("error", error ?: VpnStatus.error.orEmpty())
                 .put("killSwitch", KillSwitch.isActive(app))

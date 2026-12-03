@@ -33,7 +33,15 @@ object KillSwitch {
 
     /** 系统私人 DNS（DoT）连接的属主 AID_DNS：白名单应用的加密 DNS 经 tun 发出时用它。 */
     private const val AID_DNS = 1051
+    /**
+     * 两个标记文件，内容都是写入时的开机次数（规则重启后消失，标记随之失效）：
+     * - [MARKER]「规则可能在内核里」：保守，只在确认移除成功后才删。决定断开时要不要去移除、
+     *   VPN 停止时是否显示"断网保护中"。任何失败路径都不能误删它，否则会留下没人管的孤儿规则。
+     * - [CONFIRMED]「规则确认已完整生效」：只在写入成功时创建，任何写入/移除开始前先删。
+     *   决定连接中是否提示"断网保护未生效"。
+     */
     private const val MARKER = "killswitch"
+    private const val CONFIRMED = "killswitch.ok"
     private const val TIMEOUT_S = 10L
 
     private val LAN4 = listOf(
@@ -77,36 +85,45 @@ object KillSwitch {
             appendLine("done")
             appendLine("exit 0")
         }
+        val gen = generation.incrementAndGet()
+        confirmed(context).delete()
         val (code, out) = su(script)
         if (code != 0) {
             Log.w(TAG, "apply failed ($code): $out")
             when (code) {
                 // 脚本跑了一半（例如 IPv4 成功、IPv6 失败）：立即回滚，不留半成品规则。脚本很快，不会久等。
+                // 回滚确认成功才清标记；回滚也失败时标记保留，断开时还会再试。
                 CODE_PARTIAL, CODE_JUMP -> {
-                    su(REMOVE_SCRIPT)
-                    marker(context).delete()
+                    writeMarker(context)
+                    if (su(REMOVE_SCRIPT).first == 0) marker(context).delete()
                 }
                 // 超时：不知道执行到了哪一步。不在调用线程再等一轮（会把控制线程堵上 20 秒），
-                // 先按"规则可能存在"记下标记，后台回滚成功后再清除——即使回滚也失败，
-                // 手动断开时仍会按标记去移除，不会留下让白名单应用一直断网的孤儿规则。
+                // 先按"规则可能存在"记下标记，后台回滚。回滚轮到执行时若已有更新的写入/移除
+                // （代际变了），就不再回滚——否则会把新写入的规则删掉。
                 CODE_TIMEOUT -> {
                     writeMarker(context)
-                    Thread({ remove(context) }, "killswitch-rollback").apply { isDaemon = true }.start()
+                    Thread({
+                        synchronized(suLock) { if (generation.get() == gen) remove(context) }
+                    }, "killswitch-rollback").apply { isDaemon = true }.start()
                 }
-                // 没有 root、被拒绝等：su 没有执行脚本，什么也没写入
-                else -> marker(context).delete()
+                // 没有 root、被拒绝等：su 没有执行脚本，内核里原来有什么就还是什么，标记保持原样
+                else -> {}
             }
             return Result(false, if (code == CODE_PARTIAL || code == CODE_JUMP) "写入 iptables 规则失败" else rootError(code, out))
         }
         writeMarker(context)
+        writeMarker(context, CONFIRMED)
         Log.i(TAG, "applied: ${uids?.size ?: "all"} uids, lan=$bypassLan")
         return Result(true)
     }
 
     /** 移除全部规则。没有规则时也安全。 */
     fun remove(context: Context): Result {
+        generation.incrementAndGet()
+        confirmed(context).delete()
         val (code, out) = su(REMOVE_SCRIPT)
         if (code != 0) {
+            // 标记保留：规则可能还在，下次断开/解除时会再试
             Log.w(TAG, "remove failed ($code): $out")
             return Result(false, rootError(code, out))
         }
@@ -116,11 +133,16 @@ object KillSwitch {
     }
 
     /**
-     * 规则当前是否生效（按标记文件判断，不启动 su，可在主线程调用）。
-     * iptables 规则重启后消失，标记里记着写入时的开机次数，重启后自动失效。
+     * 规则可能在内核里（保守判断，见 [MARKER]；不启动 su，可在主线程调用）。
+     * VPN 停止时为 true 即"断网保护中"，断开/解除时据此去移除。
      */
-    fun isActive(context: Context): Boolean {
-        val f = marker(context)
+    fun isActive(context: Context): Boolean = validMarker(context, MARKER)
+
+    /** 规则确认已完整生效（见 [CONFIRMED]）。连接中为 false 时应提示"断网保护未生效"。 */
+    fun isConfirmed(context: Context): Boolean = validMarker(context, CONFIRMED)
+
+    private fun validMarker(context: Context, name: String): Boolean {
+        val f = File(context.filesDir, name)
         if (!f.exists()) return false
         val saved = runCatching { f.readText().trim().toInt() }.getOrNull()
         // 读不到开机次数（-1）时不能判定"同一次开机"，否则标记会永远有效
@@ -231,9 +253,14 @@ object KillSwitch {
 
     private fun marker(context: Context) = File(context.filesDir, MARKER)
 
-    private fun writeMarker(context: Context) {
-        runCatching { marker(context).writeText(bootCount(context).toString()) }
+    private fun confirmed(context: Context) = File(context.filesDir, CONFIRMED)
+
+    private fun writeMarker(context: Context, name: String = MARKER) {
+        runCatching { File(context.filesDir, name).writeText(bootCount(context).toString()) }
     }
+
+    /** 每次写入/移除加一：超时后的后台回滚据此判断自己是否已过时。 */
+    private val generation = java.util.concurrent.atomic.AtomicInteger(0)
 
     private fun bootCount(context: Context): Int =
         Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
