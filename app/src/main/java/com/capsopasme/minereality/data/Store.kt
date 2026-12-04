@@ -20,7 +20,8 @@ data class Settings(
     val debugLog: Boolean = false,
     /**
      * 到节点的 TCP 连接空闲多久后开始发保活探测（分钟）。上游默认 5。
-     * 调大可减少空闲长连接对基带的唤醒；应用自己的心跳不受影响。
+     * 调大可减少空闲长连接对基带的唤醒；应用自己的心跳不受影响。0 表示关闭（disable_tcp_keep_alive）。
+     * 探测只在连接空闲满这个时长后发一次，对端应答即重新计时；上游 75 秒间隔只用于无应答时的重试。
      */
     val keepAliveMinutes: Int = 5,
     /**
@@ -48,7 +49,7 @@ data class Settings(
                 blockQuic = o.optBoolean("blockQuic", true),
                 bypassLan = o.optBoolean("bypassLan", true),
                 debugLog = o.optBoolean("debugLog", false),
-                keepAliveMinutes = o.optInt("keepAliveMinutes", 5).coerceIn(1, 60),
+                keepAliveMinutes = o.optInt("keepAliveMinutes", 5).coerceIn(0, 60), // 0 = 关闭
                 killSwitch = o.optBoolean("killSwitch", false),
             )
         }
@@ -160,7 +161,11 @@ object Store {
         next
     }
 
+    /** 只保留最新一份损坏备份：里面是明文节点凭据，不能无限累积。 */
     private fun backup(context: Context, raw: String): Boolean = runCatching {
-        File(context.filesDir, "$FILE.${System.currentTimeMillis()}.bad").writeText(raw)
+        val keep = File(context.filesDir, "$FILE.${System.currentTimeMillis()}.bad")
+        keep.writeText(raw)
+        context.filesDir.listFiles { f -> f.name.startsWith("$FILE.") && f.name.endsWith(".bad") && f != keep }
+            ?.forEach { it.delete() }
     }.onFailure { android.util.Log.w(TAG, "backup failed", it) }.isSuccess
 }

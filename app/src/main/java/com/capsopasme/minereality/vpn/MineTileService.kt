@@ -147,15 +147,25 @@ class MineTileService : TileService() {
             VpnState.STARTED -> VpnStatus.nodeName.takeUnless { isLocked }?.ifEmpty { null } ?: "已连接"
             VpnState.STARTING -> "连接中…"
             VpnState.STOPPING -> "断开中…"
-            else -> when {
-                !hasNode -> "未导入节点"
-                killSwitchActive -> "断网保护中"
-                else -> "未连接"
+            else -> recentError().let { err ->
+                when {
+                    !hasNode -> "未导入节点"
+                    killSwitchActive -> "断网保护中"
+                    // 例如后台启动被系统拒绝：主页不在前台时没人显示这个错误，磁贴替它显示一会儿。
+                    // 错误信息可能含服务器地址，锁屏时只显示概括。
+                    err != null -> if (isLocked) "连接失败" else err
+                    else -> "未连接"
+                }
             }
         }
         tile.subtitle = sub
         tile.stateDescription = sub
         tile.updateTile()
+    }
+
+    /** 最近 [ERROR_SHOW_MS] 内停止时留下的错误；手动断开没有错误。 */
+    private fun recentError(): String? = VpnStatus.error?.takeIf {
+        it.isNotBlank() && SystemClock.elapsedRealtime() - VpnStatus.updatedAt < ERROR_SHOW_MS
     }
 
     private fun setPending(state: Int) {
@@ -192,6 +202,7 @@ class MineTileService : TileService() {
     companion object {
         private const val TAG = "MineTileService"
         private const val PENDING_TIMEOUT_MS = 15_000L
+        private const val ERROR_SHOW_MS = 10 * 60_000L
 
         // 进程级：磁贴服务被解绑重绑后仍然有效。只在主线程访问。
         private var pendingState: Int? = null

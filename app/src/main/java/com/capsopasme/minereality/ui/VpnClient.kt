@@ -54,7 +54,13 @@ class VpnClient(
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val s = IVpnService.Stub.asInterface(binder) ?: return
             service = s
-            runCatching { s.registerCallback(callback) }
+            // 注册时服务会立即推一次当前状态（后台由磁贴连上后打开主页，就靠这一次显示"已连接"）
+            runCatching { s.registerCallback(callback) }.onFailure { Log.w(TAG, "registerCallback failed", it) }
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            // 服务对 ACTION_BIND 不应返回 null；出现即说明绑定协议不一致，界面将收不到状态
+            Log.w(TAG, "service returned null binding")
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -100,14 +106,15 @@ class VpnClient(
             connection,
             0,
         )
+        if (!bound) Log.w(TAG, "bindService returned false")
     }
 
     fun unbind() {
         main.removeCallbacks(recheck)
         if (!bound) return
-        service?.let { runCatching { it.unregisterCallback(callback) } }
+        service?.let { s -> runCatching { s.unregisterCallback(callback) }.onFailure { Log.w(TAG, "unregisterCallback failed", it) } }
         service = null
-        runCatching { context.unbindService(connection) }
+        runCatching { context.unbindService(connection) }.onFailure { Log.w(TAG, "unbindService failed", it) }
         bound = false
     }
 

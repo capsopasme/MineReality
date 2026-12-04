@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -33,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.capsopasme.minereality.data.Settings
 import com.capsopasme.minereality.data.Store
+import com.capsopasme.minereality.vpn.BackgroundExemption
 import com.capsopasme.minereality.vpn.BoxFiles
 import com.capsopasme.minereality.vpn.KillSwitch
 import java.io.RandomAccessFile
@@ -46,6 +48,10 @@ class SettingsActivity : ComponentActivity() {
     private var initial = Settings()
     private var ignoringBattery by mutableStateOf(false)
     private var strictPrivateDns by mutableStateOf<String?>(null)
+    /** 私人 DNS 为「自动」且可能生效（见 [detectAutoPrivateDns]）。 */
+    private var autoPrivateDns by mutableStateOf(false)
+    private var exemptionBusy by mutableStateOf(false)
+    private var exemptionMessage by mutableStateOf<String?>(null)
     private var killSwitchBusy by mutableStateOf(false)
     private var killSwitchMessage by mutableStateOf<String?>(null)
     private var pageResumed = false
@@ -71,6 +77,7 @@ class SettingsActivity : ComponentActivity() {
         // 从系统设置返回时刷新状态
         ignoringBattery = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         strictPrivateDns = detectStrictPrivateDns()
+        autoPrivateDns = strictPrivateDns == null && detectAutoPrivateDns()
     }
 
     override fun onPause() {
@@ -107,6 +114,44 @@ class SettingsActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         val networks = cm.allNetworks
         return networks.firstNotNullOfOrNull { cm.getLinkProperties(it)?.privateDnsServerName }
+    }
+
+    /**
+     * 「自动」模式的私人 DNS：当前网络的 DNS 支持加密（DoT）时，系统以 AID_DNS 身份代发加密查询。
+     * 断网保护按应用 UID 拦截，拦不住这部分——VPN 意外断开后，白名单应用的域名会发给当前网络的解析器。
+     * 设置项读不到时（系统限制），退回看底层网络上私人 DNS 是否正在生效。
+     */
+    private fun detectAutoPrivateDns(): Boolean {
+        val mode = runCatching { SystemSettings.Global.getString(contentResolver, "private_dns_mode") }
+        // 未设置（null）即系统默认的「自动」
+        if (mode.isSuccess) {
+            val m = mode.getOrNull()
+            if (m == null || m == "opportunistic") return true
+            if (m == "off") return false
+        }
+        val cm = getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")
+        val networks = cm.allNetworks
+        return networks.any { n ->
+            cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
+                cm.getLinkProperties(n)?.isPrivateDnsActive == true
+        }
+    }
+
+    /** 用 root 把本应用加回系统 Doze 白名单（HyperOS 电量管家会定期移出）。 */
+    private fun restoreExemption() {
+        if (exemptionBusy) return
+        exemptionBusy = true
+        exemptionMessage = null
+        Thread({
+            val r = BackgroundExemption.restore(applicationContext)
+            runOnUiThread {
+                exemptionBusy = false
+                ignoringBattery = BackgroundExemption.isExempt(this)
+                exemptionMessage = if (r.ok) null else r.message
+                if (r.ok) Toast.makeText(this, "已恢复", Toast.LENGTH_SHORT).show()
+            }
+        }, "restore-exemption").start()
     }
 
     /** 打开前先确认有 root；关闭时立即移除规则（VPN 没在运行时也可能有残留规则）。 */
@@ -234,7 +279,7 @@ class SettingsActivity : ComponentActivity() {
                     Note(
                         "私人 DNS 为严格模式（$server）：白名单应用的域名查询会经隧道直接发给它，不经过本应用的远端 DNS；" +
                             "VPN 意外断开时，断网保护也拦不住这部分查询（加密连接由系统发出，所有应用共用）。" +
-                            "如果这是国内解析器，建议在系统设置里改为「自动」或关闭。",
+                            "建议在系统设置里把私人 DNS 改为「关闭」（「自动」在 VPN 意外断开时同样拦不住）。",
                         warn = true,
                     )
                 }
@@ -248,22 +293,49 @@ class SettingsActivity : ComponentActivity() {
                 ) { v -> setKillSwitch(v) }
                 Hairline(inset = 0.dp)
                 killSwitchMessage?.let { Note(it, warn = true) }
+                if (settings.killSwitch && autoPrivateDns) {
+                    Note(
+                        "私人 DNS 为「自动」：当前网络的 DNS 支持加密时，系统会代发加密查询，VPN 意外断开后断网保护拦不住这部分，" +
+                            "白名单应用的域名会发给当前网络的解析器。建议在系统设置里把私人 DNS 改为「关闭」。",
+                        warn = true,
+                    )
+                }
                 Note("建议同时打开下方「始终开启的 VPN」，进程被结束后由系统立即重连。开机到连上之前的几秒不受保护。")
 
                 SectionLabel("TCP 保活间隔")
-                Segmented(listOf(5, 10, 15, 30), settings.keepAliveMinutes, { "$it 分钟" }) { m ->
+                Segmented(listOf(0, 5, 10, 15, 30), settings.keepAliveMinutes, { if (it == 0) "关闭" else "$it 分钟" }) { m ->
                     update { it.copy(keepAliveMinutes = m) }
                 }
-                Note("间隔越长，锁屏时唤醒基带越少。如果锁屏后推送变慢或长连接断开，调回 5 分钟。")
+                Note(
+                    "连接空闲满这个时长才发一次探测，对端应答即重新计时。间隔越长，锁屏时唤醒基带越少；" +
+                        "「关闭」完全不发，断掉的连接要等应用自己发现。如果锁屏后推送变慢或长连接断开，调回 5 分钟。",
+                )
 
                 SectionLabel("后台与自启（HyperOS）")
                 Hairline(inset = 0.dp)
                 DetailRow(
                     "忽略电池优化",
-                    if (ignoringBattery) "已忽略" else "未忽略：深度休眠时可能被限制网络",
+                    if (ignoringBattery) {
+                        "已忽略"
+                    } else {
+                        "未忽略：HyperOS 电量管家会不定期把应用移出系统白名单，深度休眠时可能断网。点此重新设置"
+                    },
                     warn = !ignoringBattery,
                     onClick = ::requestIgnoreBattery,
                 )
+                if (!ignoringBattery) {
+                    Hairline()
+                    DetailRow(
+                        "一键恢复（需要 root）",
+                        if (exemptionBusy) {
+                            "正在执行…"
+                        } else {
+                            exemptionMessage ?: "直接加回系统白名单并解除后台限制。开启断网保护时，每次连接也会自动检查并恢复"
+                        },
+                        warn = exemptionMessage != null,
+                        onClick = ::restoreExemption,
+                    )
+                }
                 Hairline()
                 DetailRow("省电策略", "在打开的页面中选择「无限制」", onClick = ::openPowerPolicy)
                 Hairline()
