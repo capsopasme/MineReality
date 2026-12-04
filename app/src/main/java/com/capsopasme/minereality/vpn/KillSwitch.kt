@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit
  * - 「局域网不走代理」打开时放行私有地址（这部分路由本来就不走 tun），但 DNS（53/853）除外。
  * - 用 iptables-restore 整表提交，规则替换是原子的。
  *
- * 所有方法都会阻塞（启动 su），不要在主线程调用。
+ * 所有方法都会阻塞（启动 su），不要在主线程调用（[isActive]/[isConfirmed]/[sdkSandboxUid] 除外）。
  */
 object KillSwitch {
     private const val TAG = "KillSwitch"
@@ -44,16 +44,31 @@ object KillSwitch {
     private const val CONFIRMED = "killswitch.ok"
     private const val TIMEOUT_S = 10L
 
+    // 不含 100.64.0.0/10：那是运营商级 NAT 的地址段，不是局域网，放行只会让发往运营商内网的流量绕过代理
     private val LAN4 = listOf(
-        "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+        "10.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
         "224.0.0.0/4", "255.255.255.255/32",
     )
     private val LAN6 = listOf("fc00::/7", "fe80::/10", "ff00::/8")
 
-    /** 普通应用 UID 范围（主用户）。全局模式下保护整个范围。 */
-    private const val APP_UID_RANGE = "10000-19999"
+    /**
+     * 主用户的普通应用 UID（10000–19999）及其 SDK Sandbox UID（20000–29999，Android 13+ 系统会把
+     * VPN 内应用的 sandbox 进程一并纳入 VPN）。全局模式下保护整个范围。
+     */
+    private const val APP_UID_RANGE = "10000-29999"
 
     class Result(val ok: Boolean, val message: String? = null)
+
+    /**
+     * 应用 UID 对应的 SDK Sandbox UID（同一用户内 appId + 10000）；不是普通应用 UID 时返回 null。
+     * 与系统 Process.toSdkSandboxUid 的算法相同（那个接口不在公开 SDK 里，不直接调用）。
+     */
+    fun sdkSandboxUid(uid: Int): Int? {
+        val appId = uid % PER_USER_RANGE
+        return if (appId in 10000..19999) uid + 10000 else null
+    }
+
+    private const val PER_USER_RANGE = 100000
 
     /** 是否已检测到 root。 */
     fun checkRoot(): Result {
@@ -204,7 +219,7 @@ object KillSwitch {
         exit 0
     """.trimIndent()
 
-    private fun rootError(code: Int, out: String): String = when {
+    internal fun rootError(code: Int, out: String): String = when {
         code == CODE_NO_SU -> "没有 root：请在 KernelSU 管理器中授权 MineReality"
         code == CODE_TIMEOUT -> "root 命令超时"
         out.contains("denied", ignoreCase = true) || out.contains("not allowed", ignoreCase = true) ->
@@ -216,7 +231,7 @@ object KillSwitch {
     private val suLock = Any()
 
     /** 以 root 执行脚本（经 stdin 传入，不出现在进程参数里）。返回退出码和合并后的输出。 */
-    private fun su(script: String): Pair<Int, String> = synchronized(suLock) { suLocked(script) }
+    internal fun su(script: String): Pair<Int, String> = synchronized(suLock) { suLocked(script) }
 
     private fun suLocked(script: String): Pair<Int, String> {
         val process = try {

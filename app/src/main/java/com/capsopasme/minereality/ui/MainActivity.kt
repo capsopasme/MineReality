@@ -90,6 +90,10 @@ class MainActivity : ComponentActivity() {
     /** 断网保护规则确认已完整生效（连接中为 false 时提示"未生效"）。 */
     private var killSwitchConfirmed by mutableStateOf(false)
     private var lifting by mutableStateOf(false)
+    /** 磁贴要求「打开并连接」，等拿到服务的真实状态后再执行（见 [runPendingConnect]）。 */
+    private var pendingConnect = false
+    /** 本次可见期间（bind 之后）是否已收到过服务的真实状态；onStop 解绑后失效。 */
+    private var stateKnown = false
 
     private lateinit var client: VpnClient
     private val ui = Handler(Looper.getMainLooper())
@@ -127,6 +131,8 @@ class MainActivity : ComponentActivity() {
             }
             if (s.state != VpnState.STOPPED) localError = null
             refreshKillSwitch()
+            stateKnown = true
+            runPendingConnect()
         }
         profile = Store.load(this)
         handleIntent(intent)
@@ -181,6 +187,18 @@ class MainActivity : ComponentActivity() {
             return
         }
         intent.action = null
+        pendingConnect = true
+        runPendingConnect()
+    }
+
+    /**
+     * 不能在收到 intent 时直接看 [snapshot]：onNewIntent 先于 onStart 执行，此时界面已解绑，
+     * [snapshot] 可能是进后台前留下的旧"已连接"，会把这次连接请求静默吞掉。
+     * 所以等 bind 后拿到真实状态（未运行时 bind 当场报告"未连接"，运行中则等服务推送）再决定。
+     */
+    private fun runPendingConnect() {
+        if (!pendingConnect || !stateKnown) return
+        pendingConnect = false
         profile = Store.load(this)
         if (snapshot.state != VpnState.STOPPED) return
         if (profile.selected == null) {
@@ -201,6 +219,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         onScreen = false
+        stateKnown = false
         ui.removeCallbacks(networkRecheck)
         client.unbind()
         unregisterReceiver(stoppedReceiver)

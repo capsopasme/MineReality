@@ -21,8 +21,14 @@ import java.net.NetworkInterface
  *   与出站接口无关。换网络走 onAvailable，换地址走 onLinkPropertiesChanged。
  * - 只有网络/网卡/地址真的变化才通知内核，避免无谓地重置连接（重置连接本身会唤醒基带）。
  * - 新网络刚出现时网卡可能还没就绪：在监听线程上延迟重试，不睡眠、不阻塞任何线程。
+ * - 网络事件去抖 [DEBOUNCE_MS]：Wi-Fi 边缘、双通道切换时成串到来的 onLost/onAvailable/地址变化只处理最后一次，
+ *   不会连续重置连接。内核启动时的那次同步回调（[setListener]）不去抖。
+ * - 同一网卡上换了网络或 IPv4 地址：sing-box 只按网卡名+序号判断，会忽略这次通知，
+ *   由 [onSameInterfaceChange] 让服务主动重置连接。
+ *
+ * @param onSameInterfaceChange 在监听线程调用，调用方自行切到自己的线程。
  */
-class NetworkMonitor(context: Context) {
+class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> Unit) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val thread = HandlerThread("network-monitor").apply { start() }
     private val handler = Handler(thread.looper)
@@ -38,6 +44,8 @@ class NetworkMonitor(context: Context) {
     @Volatile private var lastIndex = -2
     @Volatile private var lastNetwork: Network? = null
     @Volatile private var lastAddresses: Set<String> = emptySet()
+    /** 只用于判断要不要重置连接：IPv6 临时地址轮换不算（见 [attempt]）。 */
+    @Volatile private var lastV4: Set<String> = emptySet()
     private var registered = false
 
     // 只在监听线程访问
@@ -51,6 +59,11 @@ class NetworkMonitor(context: Context) {
                 Log.w(TAG, "default network has no usable interface yet")
             }
         }
+    }
+
+    /** 去抖后的网络事件处理（监听线程）。 */
+    private val settle = Runnable {
+        if (!attempt(force = false)) scheduleRetry() else handler.removeCallbacks(retry)
     }
 
     private val request = NetworkRequest.Builder()
@@ -94,6 +107,7 @@ class NetworkMonitor(context: Context) {
         registered = false
         listener = null
         handler.removeCallbacks(retry)
+        handler.removeCallbacks(settle)
         resetDedup()
     }
 
@@ -116,7 +130,9 @@ class NetworkMonitor(context: Context) {
 
     /** 监听线程。 */
     private fun onNetworkEvent() {
-        if (!attempt(force = false)) scheduleRetry() else handler.removeCallbacks(retry)
+        handler.removeCallbacks(retry)
+        handler.removeCallbacks(settle)
+        handler.postDelayed(settle, DEBOUNCE_MS)
     }
 
     /** 监听线程。 */
@@ -131,6 +147,7 @@ class NetworkMonitor(context: Context) {
         lastIndex = -2
         lastNetwork = null
         lastAddresses = emptySet()
+        lastV4 = emptySet()
     }
 
     /** @return false 表示默认网络的网卡还没就绪，需要稍后重试。 */
@@ -143,6 +160,7 @@ class NetworkMonitor(context: Context) {
                 lastIndex = -1
                 lastNetwork = null
                 lastAddresses = emptySet()
+                lastV4 = emptySet()
                 l.updateDefaultInterface("", -1, false, false)
             }
             return true
@@ -151,19 +169,25 @@ class NetworkMonitor(context: Context) {
         val name = link.interfaceName ?: return false
         val index = runCatching { NetworkInterface.getByName(name)?.index }.getOrNull() ?: return false
         // 只比较 IPv4：移动网络的 IPv6 临时地址会定期轮换，但不影响已有连接，不应触发重置。
-        val addresses = link.linkAddresses.map { it.address }
-            .let { all -> all.filterIsInstance<java.net.Inet4Address>().ifEmpty { all } }
-            .mapTo(HashSet()) { it.hostAddress.orEmpty() }
+        val all = link.linkAddresses.map { it.address }
+        val v4 = all.filterIsInstance<java.net.Inet4Address>().mapTo(HashSet()) { it.hostAddress.orEmpty() }
+        val addresses = v4.ifEmpty { all.mapTo(HashSet()) { it.hostAddress.orEmpty() } }
         // 只有"真的换了网络"才通知：网络对象、网卡或地址变化。
         // 换 Wi-Fi 热点时网卡名不变但网络对象变了，也必须通知。
         val changed = network != lastNetwork || name != lastName || index != lastIndex || addresses != lastAddresses
         if (force || changed) {
+            // 网卡名和序号都没变，只是换了网络对象或 IPv4 地址：内核会忽略这次通知，需要额外重置连接。
+            // 纯 IPv6 网络上只认网络对象变化（地址集合里只有会轮换的 IPv6 地址）。
+            val sameInterface = !force && lastIndex >= 0 && name == lastName && index == lastIndex &&
+                (network != lastNetwork || v4 != lastV4)
             lastName = name
             lastIndex = index
             lastNetwork = network
             lastAddresses = addresses
+            lastV4 = v4
             Log.i(TAG, "default interface: $name ($index)")
             l.updateDefaultInterface(name, index, false, false)
+            if (sameInterface) onSameInterfaceChange()
         }
         return true
     }
@@ -172,5 +196,6 @@ class NetworkMonitor(context: Context) {
         private const val TAG = "NetworkMonitor"
         private const val MAX_RETRIES = 10
         private const val RETRY_DELAY_MS = 100L
+        private const val DEBOUNCE_MS = 400L
     }
 }

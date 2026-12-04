@@ -64,7 +64,8 @@ class MineVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         notification = ServiceNotification(this)
-        monitor = NetworkMonitor(this)
+        // 同一网卡上换了网络或 IPv4 地址（例如换 Wi-Fi 热点）：内核按网卡名+序号判断，不会自己重置，这里补上
+        monitor = NetworkMonitor(this) { post { resetNetworkInternal() } }
         platform = BoxPlatform(this, monitor, LocalResolver(monitor))
     }
 
@@ -222,6 +223,11 @@ class MineVpnService : VpnService() {
             connectedAt = android.os.SystemClock.elapsedRealtime()
             setState(VpnState.STARTED, null)
             notification.update(connectedNotification())
+            // 已授权 root（开了断网保护）且被电量管家移出了 Doze 白名单：连上后顺带恢复一次，没有任何定时器
+            if (profile.settings.killSwitch) {
+                runCatching { if (!BackgroundExemption.isExempt(this)) BackgroundExemption.restore(this) }
+                    .onFailure { Log.w(TAG, "restore background exemption", it) }
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "start failed", e)
             fail(e.message ?: e.javaClass.simpleName)
@@ -250,6 +256,17 @@ class MineVpnService : VpnService() {
             Log.e(TAG, "reload failed", e)
             fail(e.message ?: e.javaClass.simpleName)
         }
+    }
+
+    /**
+     * 关闭全部现有连接，让应用在新网络上重连。sing-box 的默认网卡监听只在网卡名或序号变化时重置，
+     * 同一网卡换了网络（换 Wi-Fi 热点、移动数据重新分配 IPv4）时旧连接会一直卡在失效的出口上重传。
+     */
+    private fun resetNetworkInternal() {
+        if (state != VpnState.STARTED) return
+        val server = commandServer ?: return
+        Log.i(TAG, "same-interface network change, resetting connections")
+        runCatching { server.resetNetwork() }.onFailure { Log.w(TAG, "resetNetwork", it) }
     }
 
     /**
@@ -310,9 +327,11 @@ class MineVpnService : VpnService() {
         val uids = if (settings.allowedApps.isEmpty()) {
             null
         } else {
-            settings.allowedApps.mapNotNullTo(sortedSetOf<Int>()) { pkg ->
+            val apps = settings.allowedApps.mapNotNullTo(sortedSetOf<Int>()) { pkg ->
                 runCatching { packageManager.getPackageUid(pkg, 0) }.getOrNull()
             }.apply { remove(own) }
+            // 系统会把白名单应用的 SDK Sandbox 进程（uid + 10000）也纳入 VPN：同样要放行进 tun、拦住直连
+            apps + apps.mapNotNull(KillSwitch::sdkSandboxUid)
         }
         val result = KillSwitch.apply(this, uids, own, settings.bypassLan)
         if (!result.ok) killSwitchError = result.message ?: "断网保护未生效"
@@ -553,6 +572,7 @@ class MineVpnService : VpnService() {
             try {
                 for (i in 0 until n) {
                     runCatching { callbacks.getBroadcastItem(i).onStateChanged(newState, error, nodeName, connectedAt) }
+                        .onFailure { Log.w(TAG, "state callback failed", it) }
                 }
             } finally {
                 callbacks.finishBroadcast()
@@ -571,9 +591,15 @@ class MineVpnService : VpnService() {
         Log.i(TAG, "core notification: ${n.title} ${n.body}")
     }
 
+    /**
+     * 注意名称解析：IVpnService 是 Java 接口，有 getState()/getLastError()。在这个匿名 Stub 里直接写
+     * `state`、`lastError`，Kotlin 会解析成 Stub 自身的合成属性（即调用 getState()/getLastError()），
+     * 而不是外层字段——getState() 里再读 `state` 就是无限递归（StackOverflowError）。
+     * 所以这里读外层状态一律写 `this@MineVpnService.`。
+     */
     private val binder = object : IVpnService.Stub() {
-        override fun getState(): Int = state
-        override fun getLastError(): String? = lastError
+        override fun getState(): Int = this@MineVpnService.state
+        override fun getLastError(): String? = this@MineVpnService.lastError
         override fun stop() {
             post { stopInternal(null) }
         }
@@ -587,7 +613,9 @@ class MineVpnService : VpnService() {
             // 再被这里的旧快照覆盖（oneway 调用不阻塞，持锁发送没有死锁风险）
             synchronized(callbacks) {
                 callbacks.register(callback)
-                runCatching { callback.onStateChanged(state, lastError, nodeName, connectedAt) }
+                val s = this@MineVpnService
+                runCatching { callback.onStateChanged(s.state, s.lastError, s.nodeName, s.connectedAt) }
+                    .onFailure { Log.w(TAG, "initial state callback failed", it) }
             }
         }
 

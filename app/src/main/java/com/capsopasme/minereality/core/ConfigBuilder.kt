@@ -25,8 +25,9 @@ object ConfigBuilder {
     private const val REMOTE_DNS = "1.1.1.1"
 
     // 不能包含回环地址：VpnService.Builder.excludeRoute 遇到回环直接抛 "Bad address"（回环本来也不走 TUN）。
+    // 不含 100.64.0.0/10：运营商级 NAT 地址段不是局域网，排除它只会让发往运营商内网的流量绕过代理。
     private val PRIVATE_ROUTES = listOf(
-        "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16",
+        "10.0.0.0/8", "169.254.0.0/16",
         "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
         "fc00::/7", "fe80::/10", "ff00::/8",
     )
@@ -108,7 +109,14 @@ object ConfigBuilder {
             .put("packet_encoding", "xudp")
             .put("tls", tls)
             .put("domain_resolver", "local")
-            .put("tcp_keep_alive", "${settings.keepAliveMinutes}m")
+            .apply {
+                // 0 = 关闭内核层 TCP 保活：空闲连接不再发探测包，失效连接靠应用自己的超时/心跳发现
+                if (settings.keepAliveMinutes <= 0) {
+                    put("disable_tcp_keep_alive", true)
+                } else {
+                    put("tcp_keep_alive", "${settings.keepAliveMinutes}m")
+                }
+            }
     }
 
     private fun route(settings: Settings): JSONObject {
