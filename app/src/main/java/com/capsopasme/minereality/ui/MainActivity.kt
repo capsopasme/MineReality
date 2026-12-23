@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -70,6 +71,7 @@ import com.capsopasme.minereality.BuildConfig
 import com.capsopasme.minereality.data.Profile
 import com.capsopasme.minereality.data.Store
 import com.capsopasme.minereality.vpn.KillSwitch
+import com.capsopasme.minereality.vpn.PrivateDns
 import com.capsopasme.minereality.vpn.VpnNetworks
 import com.capsopasme.minereality.vpn.VpnState
 import kotlinx.coroutines.delay
@@ -90,6 +92,7 @@ class MainActivity : ComponentActivity() {
     /** 断网保护规则确认已完整生效（连接中为 false 时提示"未生效"）。 */
     private var killSwitchConfirmed by mutableStateOf(false)
     private var lifting by mutableStateOf(false)
+    private var privateDns by mutableStateOf<PrivateDns.Mode>(PrivateDns.Mode.Off)
     /** 磁贴要求「打开并连接」，等拿到服务的真实状态后再执行（见 [runPendingConnect]）。 */
     private var pendingConnect = false
     /** 本次可见期间（bind 之后）是否已收到过服务的真实状态；onStop 解绑后失效。 */
@@ -146,6 +149,7 @@ class MainActivity : ComponentActivity() {
                     killSwitchActive = killSwitchActive,
                     killSwitchConfirmed = killSwitchConfirmed,
                     lifting = lifting,
+                    privateDns = privateDns,
                     onLiftKillSwitch = ::liftKillSwitch,
                     onToggle = ::toggle,
                     onOpenNodes = { startActivity(Intent(this, NodesActivity::class.java)) },
@@ -200,11 +204,18 @@ class MainActivity : ComponentActivity() {
         if (!pendingConnect || !stateKnown) return
         pendingConnect = false
         profile = Store.load(this)
-        if (snapshot.state != VpnState.STOPPED) return
-        if (profile.selected == null) {
-            startActivity(Intent(this, NodesActivity::class.java))
-        } else {
-            requestNotificationThenConnect()
+        if (snapshot.state == VpnState.STOPPED) connectOrGuide()
+    }
+
+    /** 缺节点或没选应用时带用户去对应的页面，齐了才连接。 */
+    private fun connectOrGuide() {
+        when {
+            profile.selected == null -> startActivity(Intent(this, NodesActivity::class.java))
+            !profile.settings.hasTarget -> {
+                Toast.makeText(this, "先勾选要走代理的应用", Toast.LENGTH_SHORT).show()
+                startActivity(Intent(this, AppsActivity::class.java))
+            }
+            else -> requestNotificationThenConnect()
         }
     }
 
@@ -212,6 +223,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         onScreen = true
         profile = Store.load(this)
+        privateDns = PrivateDns.mode(this)
         refreshKillSwitch()
         registerReceiver(stoppedReceiver, IntentFilter(VpnState.ACTION_STOPPED), RECEIVER_NOT_EXPORTED)
         client.bind()
@@ -229,13 +241,7 @@ class MainActivity : ComponentActivity() {
     private fun toggle() {
         localError = null
         when (snapshot.state) {
-            VpnState.STOPPED -> {
-                if (profile.selected == null) {
-                    startActivity(Intent(this, NodesActivity::class.java))
-                } else {
-                    requestNotificationThenConnect()
-                }
-            }
+            VpnState.STOPPED -> connectOrGuide()
             // 连接中也允许点：表示取消
             VpnState.STARTED, VpnState.STARTING -> client.stop()
             else -> {}
@@ -310,6 +316,7 @@ private fun MainScreen(
     killSwitchActive: Boolean,
     killSwitchConfirmed: Boolean,
     lifting: Boolean,
+    privateDns: PrivateDns.Mode,
     onLiftKillSwitch: () -> Unit,
     onToggle: () -> Unit,
     onOpenNodes: () -> Unit,
@@ -402,6 +409,8 @@ private fun MainScreen(
                     Text(error, style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 state == VpnState.STARTED && profile.settings.killSwitch && !killSwitchConfirmed ->
                     Text("断网保护未生效：检查 KernelSU 是否授予 root", style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2)
+                state == VpnState.STARTED && privateDnsWarning(privateDns, profile.settings.killSwitch) != null ->
+                    TextAction(privateDnsWarning(privateDns, profile.settings.killSwitch).orEmpty(), color = p.danger, style = Type.caption, onClick = onOpenSettings)
             }
         }
 
@@ -411,7 +420,7 @@ private fun MainScreen(
         NavRow("节点", profile.selected?.name ?: "未导入", onOpenNodes)
         Hairline()
         val count = profile.settings.allowedApps.size
-        NavRow("分应用代理", if (count == 0) "全部应用" else "$count 个", onOpenApps)
+        NavRow("分应用代理", if (profile.settings.globalProxy) "全部应用" else if (count == 0) "未选择" else "$count 个", onOpenApps)
         Hairline(inset = 0.dp)
         Text(
             "${BuildConfig.VERSION_NAME} · sing-box ${BuildConfig.SING_BOX_VERSION}",
@@ -421,6 +430,13 @@ private fun MainScreen(
             modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
         )
     }
+}
+
+/** 会让域名查询绕开本应用的私人 DNS 设置；点进设置页可一键关闭。 */
+private fun privateDnsWarning(mode: PrivateDns.Mode, killSwitch: Boolean): String? = when {
+    mode is PrivateDns.Mode.Strict -> "私人 DNS 未关闭，域名查询不经过本应用 ›"
+    mode is PrivateDns.Mode.Auto && killSwitch -> "私人 DNS 未关闭，断网保护不完整 ›"
+    else -> null
 }
 
 @Composable

@@ -15,7 +15,10 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * sing-box 的 "local" DNS 服务器：通过系统 DnsResolver 在底层网络上查询。
- * 只用于解析节点自身的域名（应用的查询都经代理发往远端）。
+ * 只用于节点自身的域名和家里路由器的管理域名（应用的其他查询都经代理发往远端）。
+ *
+ * 切换网络时旧网络先消失、新网络几十到几百毫秒后才出现：这段空窗里等一小会儿再查，
+ * 不立刻报错让正在重连的应用白白失败一次。
  *
  * 每次查询最多等 [TIMEOUT_S] 秒：系统解析器正常总会回调，但若某次没有回调，
  * 内核的这个线程不能被永久卡住。超时或取消后迟到的回调一律丢弃，不再碰 [ExchangeContext]。
@@ -65,7 +68,7 @@ class LocalResolver(private val monitor: NetworkMonitor) : LocalDNSTransport {
     }
 
     override fun exchange(ctx: ExchangeContext, message: ByteArray) {
-        val network = monitor.defaultNetwork ?: error("no default network")
+        val network = monitor.awaitDefaultNetwork(NETWORK_WAIT_MS) ?: throw IOException("no default network")
         val q = Query(ctx)
         DnsResolver.getInstance().rawQuery(
             network, message, DnsResolver.FLAG_NO_RETRY, executor, q.signal,
@@ -81,7 +84,7 @@ class LocalResolver(private val monitor: NetworkMonitor) : LocalDNSTransport {
     }
 
     override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
-        val net = monitor.defaultNetwork ?: error("no default network")
+        val net = monitor.awaitDefaultNetwork(NETWORK_WAIT_MS) ?: throw IOException("no default network")
         val q = Query(ctx)
         val callback = object : DnsResolver.Callback<List<InetAddress>> {
             override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
@@ -107,5 +110,6 @@ class LocalResolver(private val monitor: NetworkMonitor) : LocalDNSTransport {
 
     companion object {
         private const val TIMEOUT_S = 10L
+        private const val NETWORK_WAIT_MS = 1000L
     }
 }

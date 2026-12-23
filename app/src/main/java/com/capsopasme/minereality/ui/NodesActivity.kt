@@ -52,6 +52,7 @@ class NodesActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        setRecentsScreenshotEnabled(false) // 节点地址不进最近任务的缩略图，主动截屏不受影响
         profile = Store.load(this)
         // 只用来通知服务重载/断开，本页不显示连接状态
         client = VpnClient(applicationContext) { }

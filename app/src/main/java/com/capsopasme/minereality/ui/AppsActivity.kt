@@ -70,7 +70,9 @@ class AppsActivity : ComponentActivity() {
     }
 
     private val selected = mutableStateListOf<String>()
+    private var globalProxy by mutableStateOf(false)
     private var initial: Set<String> = emptySet()
+    private var initialGlobal = false
     private var apps by mutableStateOf<List<AppEntry>?>(null)
     private lateinit var client: VpnClient
 
@@ -81,8 +83,11 @@ class AppsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        initial = Store.load(this).settings.allowedApps
+        val settings = Store.load(this).settings
+        initial = settings.allowedApps
+        initialGlobal = settings.globalProxy
         selected.addAll(initial)
+        globalProxy = initialGlobal
         client = VpnClient(applicationContext) { }
         setContent {
             AppTheme {
@@ -110,13 +115,14 @@ class AppsActivity : ComponentActivity() {
         val installed = apps?.mapTo(HashSet()) { it.packageName }
         // 顺便清理已卸载的应用
         val next = selected.filter { installed == null || it in installed }.toSet()
-        if (next == initial) return
-        if (Store.update(this) { it.copy(settings = it.settings.copy(allowedApps = next)) } == null) {
+        if (next == initial && globalProxy == initialGlobal) return
+        if (Store.update(this) { it.copy(settings = it.settings.copy(allowedApps = next, globalProxy = globalProxy)) } == null) {
             // 读写配置失败：不更新 initial，下次离开页面会再试
             Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
             return
         }
         initial = next
+        initialGlobal = globalProxy
         client.reload()
     }
 
@@ -162,21 +168,34 @@ class AppsActivity : ComponentActivity() {
         var showSystem by remember { mutableStateOf(false) }
         var onlySelected by remember { mutableStateOf(false) }
         var showHelp by remember { mutableStateOf(false) }
+        var confirmClear by remember { mutableStateOf(false) }
+        var confirmGlobal by remember { mutableStateOf(false) }
 
         Page(
             title = "分应用代理",
             onBack = ::finish,
-            subtitle = if (selected.isEmpty()) "未选择：全部应用都走代理" else "已选 ${selected.size} 个 · 其余应用不经过 VPN",
+            subtitle = when {
+                globalProxy -> "全部应用都走代理"
+                selected.isEmpty() -> "还没有选择应用，选了才能连接"
+                else -> "已选 ${selected.size} 个 · 其余应用不经过 VPN"
+            },
             actions = {
                 TextAction("说明") { showHelp = true }
-                TextAction("清空", enabled = selected.isNotEmpty()) { selected.clear() }
+                TextAction("清空", enabled = selected.isNotEmpty() && !globalProxy) { confirmClear = true }
             },
         ) {
+            SwitchRow("代理全部应用", "银行、支付、政务应用也会从境外访问，可能触发风控", globalProxy) { on ->
+                if (on) confirmGlobal = true else globalProxy = false
+            }
+            if (globalProxy) {
+                Hairline(inset = 0.dp)
+                return@Page
+            }
             FlatField(
                 value = query,
                 onChange = { query = it },
                 placeholder = "搜索应用名或包名",
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 6.dp),
             )
             Row(
                 Modifier.padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 8.dp),
@@ -223,6 +242,41 @@ class AppsActivity : ComponentActivity() {
                         )
                     }
                 }
+            }
+        }
+
+        if (confirmClear) {
+            FlatDialog(
+                title = "清空已选应用",
+                onDismiss = { confirmClear = false },
+                confirm = "清空",
+                destructive = true,
+                onConfirm = {
+                    selected.clear()
+                    confirmClear = false
+                },
+            ) {
+                Text("取消全部 ${selected.size} 个应用。没有选择应用时不能连接，正在连接的 VPN 会断开。", style = Type.body, color = p.text2)
+            }
+        }
+
+        if (confirmGlobal) {
+            FlatDialog(
+                title = "代理全部应用",
+                onDismiss = { confirmGlobal = false },
+                confirm = "仍要打开",
+                destructive = true,
+                onConfirm = {
+                    globalProxy = true
+                    confirmGlobal = false
+                },
+            ) {
+                Text(
+                    "手机上所有应用都会从节点的境外 IP 访问网络，包括银行、支付和政务应用，可能触发异地登录或账户风控。" +
+                        "已勾选的应用会保留，关闭后恢复。",
+                    style = Type.body,
+                    color = p.text2,
+                )
             }
         }
 

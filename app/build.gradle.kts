@@ -17,13 +17,25 @@ fun loadProps(name: String): Properties = Properties().apply {
 val versionProps = loadProps("version.properties")
 val libboxProps = loadProps("libbox.properties")
 
-// 签名：CI 通过环境变量注入；本地可写在 local.properties。都没有时 release 退回 debug 签名。
+// 签名：CI 通过环境变量注入；本地可写在 local.properties。
+// 都没有时 release 直接构建失败，不悄悄改用 debug 签名：同一台电脑上用 debug 签名的其他应用
+// 会因此拿到 signature 级的遥控权限（能关掉 VPN 和断网保护），也无法覆盖安装正式版。
+// 本地确实只想试装时显式加 -PallowDebugSigning=true。
 val localProps = loadProps("local.properties")
 fun signingValue(key: String): String? =
     System.getenv(key)?.takeIf { it.isNotBlank() } ?: localProps.getProperty(key)?.takeIf { it.isNotBlank() }
 
 val keystoreFile = rootProject.file("app/release.keystore")
 val hasReleaseSigning = keystoreFile.exists() && signingValue("KEYSTORE_PASSWORD") != null
+val allowDebugSigning = providers.gradleProperty("allowDebugSigning").orNull.toBoolean()
+
+if (!hasReleaseSigning && !allowDebugSigning) {
+    gradle.taskGraph.whenReady {
+        if (allTasks.any { it.project == project && it.name == "packageRelease" }) {
+            throw GradleException("没有发布签名（app/release.keystore 与 KEYSTORE_PASSWORD）。只想本地试装请加 -PallowDebugSigning=true")
+        }
+    }
+}
 
 android {
     namespace = "com.capsopasme.minereality"
@@ -57,15 +69,17 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                logger.warn("MineReality: 未找到发布签名，release 使用 debug 签名（无法覆盖安装正式签名的版本）")
-                signingConfigs.getByName("debug")
+            signingConfig = when {
+                hasReleaseSigning -> signingConfigs.getByName("release")
+                allowDebugSigning -> signingConfigs.getByName("debug")
+                else -> null // 上面的检查会让打包失败
             }
             vcsInfo.include = false
         }
     }
+
+    // 单元测试与 release 共用一次编译
+    testBuildType = "release"
 
     dependenciesInfo {
         includeInApk = false
@@ -89,6 +103,13 @@ android {
     }
 }
 
+// 测试把各种设置组合下生成的内核配置写到这里，scripts/check-config.sh 再交给真正的内核校验
+tasks.withType<Test>().configureEach {
+    val out = layout.buildDirectory.dir("config-samples").get().asFile
+    outputs.dir(out)
+    systemProperty("configSamplesDir", out.path)
+}
+
 tasks.withType<KotlinCompile>().configureEach {
     compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
 }
@@ -104,4 +125,8 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
+
+    testImplementation("junit:junit:4.13.2")
+    // android.jar 里的 org.json 在单元测试中是空壳
+    testImplementation("org.json:json:20250517")
 }

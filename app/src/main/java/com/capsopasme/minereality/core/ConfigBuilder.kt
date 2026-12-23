@@ -11,6 +11,8 @@ import org.json.JSONObject
  *
  * 省电相关的刻意取舍：
  * - 不做 sniff：所有流量都走代理，不需要按域名分流；DNS 按 53 端口劫持即可。
+ *   sniff 要等每个连接的首包（最多 300 毫秒），服务器先说话的协议（SSH、IMAP）每次都会等满；
+ *   得到的域名也只用于本地规则匹配，不会传给节点。
  * - 不开 find_process：分应用由系统内核完成。
  * - 无 urltest / clash_api / ntp / 规则集。
  */
@@ -19,8 +21,23 @@ object ConfigBuilder {
     /** TUN 地址刻意避开私有网段，否则排除局域网路由时会把 TUN 自己的 DNS 地址也排除掉。 */
     private const val TUN_INET4 = "198.18.0.1/30"
     private const val TUN_INET6 = "2001:2::1/126"
-    /** TUN 自身所在网段：除 53 端口（已被劫持）外，发往这里的流量没有意义，不该经代理发到节点。 */
-    private val TUN_SUBNETS = listOf("198.18.0.0/30", "2001:2::/126")
+    /**
+     * 进了 TUN 也绝不该发到节点的地址，本地直接拒绝：
+     * - TUN 自身网段：除 53 端口（已被劫持）外没有意义，例如系统"自动"私人 DNS 对 853 的试探；
+     * - 链路本地、组播、广播：离开本机所在链路就没有意义。「局域网不走代理」打开时已在路由层排除，
+     *   关闭时应用的设备发现（mDNS / SSDP）会不停地在节点上开 UDP 会话；
+     * - 云主机的元数据地址（169.254.169.254、阿里云 100.100.100.200、AWS IPv6）：节点就在云主机上，
+     *   恶意网页可以借隧道去读节点机器的临时凭据。
+     */
+    private val NEVER_PROXY = listOf(
+        "198.18.0.0/30", "2001:2::/126",
+        "169.254.0.0/16", "fe80::/10",
+        "224.0.0.0/4", "255.255.255.255/32", "ff00::/8",
+        "100.100.100.200/32", "fd00:ec2::254/128",
+    )
+
+    /** 只在家里的路由器上才有意义的域名：交给当前网络的 DNS，否则按域名打不开路由器后台。 */
+    private val LAN_DOMAINS = listOf("lan", "home.arpa", "miwifi.com", "tplogin.cn")
 
     private const val REMOTE_DNS = "1.1.1.1"
 
@@ -56,7 +73,7 @@ object ConfigBuilder {
         val servers = JSONArray()
             // 应用的 DNS 查询经代理发往远端解析器（隧道已加密，用 TCP 即可，比 DoT/DoH 省一次 TLS）。
             .put(JSONObject().put("type", "tcp").put("tag", "remote").put("server", REMOTE_DNS).put("detour", "proxy"))
-            // 只用来解析节点自身的域名，走系统解析器和真实网络。
+            // 走系统解析器和真实网络：只用于节点自身的域名，以及 LAN_DOMAINS。
             .put(JSONObject().put("type", "local").put("tag", "local"))
         val rules = JSONArray()
             // 部分应用反复发 ANY 查询，上游只会回 NOTIMP：本地直接回答，省掉经代理的往返。
@@ -65,6 +82,9 @@ object ConfigBuilder {
             rules.put(
                 JSONObject().put("query_type", JSONArray().put("AAAA")).put("action", "predefined").put("rcode", "NOERROR"),
             )
+        }
+        if (settings.bypassLan) {
+            rules.put(JSONObject().put("domain_suffix", JSONArray(LAN_DOMAINS)).put("action", "route").put("server", "local"))
         }
         return JSONObject()
             .put("servers", servers)
@@ -108,7 +128,15 @@ object ConfigBuilder {
             .put("flow", Node.FLOW)
             .put("packet_encoding", "xudp")
             .put("tls", tls)
-            .put("domain_resolver", "local")
+            .put(
+                "domain_resolver",
+                JSONObject()
+                    .put("server", "local")
+                    // 不写就继承全局的 ipv4_only（那是给应用用的）：只有 AAAA 记录的节点域名会永远连不上
+                    .put("strategy", "prefer_ipv4")
+                    // 节点换了 IP 之后，乐观缓存会先拿过期地址去连一次
+                    .put("disable_optimistic_cache", true),
+            )
             .apply {
                 // 0 = 关闭内核层 TCP 保活：空闲连接不再发探测包，失效连接靠应用自己的超时/心跳发现
                 if (settings.keepAliveMinutes <= 0) {
@@ -122,8 +150,7 @@ object ConfigBuilder {
     private fun route(settings: Settings): JSONObject {
         val rules = JSONArray()
             .put(JSONObject().put("port", 53).put("action", "hijack-dns"))
-            // 例如系统"自动"私人 DNS 会对 TUN 的 DNS 地址试探 853 端口：本地直接拒绝，不让它变成一次到节点的连接。
-            .put(JSONObject().put("ip_cidr", JSONArray(TUN_SUBNETS)).put("action", "reject"))
+            .put(JSONObject().put("ip_cidr", JSONArray(NEVER_PROXY)).put("action", "reject"))
         if (!settings.ipv6) {
             rules.put(JSONObject().put("ip_version", 6).put("action", "reject"))
         }
@@ -134,6 +161,8 @@ object ConfigBuilder {
             .put("rules", rules)
             .put("final", "proxy")
             .put("auto_detect_interface", true)
-            .put("default_domain_resolver", "local")
+            // 目前没有用到它的地方（节点单独指定了解析器，远端 DNS 是 IP）。
+            // 设成 remote：以后加了域名型的服务器又忘了指定时，走隧道解析，而不是悄悄发给运营商。
+            .put("default_domain_resolver", "remote")
     }
 }

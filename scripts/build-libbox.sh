@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# 从 sing-box 源码编译精简版 libbox.aar，输出到 app/libs/libbox.aar。
+# 从 sing-box 源码编译精简版 libbox.aar，输出到 app/libs/libbox.aar；
+# 再用同一份源码、同样的标签编译一个本机命令行版 build/sing-box-cli，供 scripts/check-config.sh 校验配置。
 #
-# 依赖：Go（版本以 sing-box go.mod 为准）、JDK 17+、Android SDK + NDK。
-# 用法：scripts/build-libbox.sh            # 自动拉取源码到 build/sing-box
-#       SING_BOX_SRC=/path scripts/build-libbox.sh   # 使用已有源码目录
+# 依赖：Go 1.21+（会自动切换到 libbox.properties 里的 GO_VERSION）、JDK 17+、Android SDK + NDK。
+# 用法：scripts/build-libbox.sh            # 自动拉取源码到 build/sing-box，版本不对会切换
+#       SING_BOX_SRC=/path scripts/build-libbox.sh   # 使用已有源码目录（只核对，不改动它）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -12,6 +13,8 @@ cd "$ROOT"
 prop() { grep -E "^$1=" libbox.properties | head -1 | cut -d= -f2-; }
 
 SING_BOX_VERSION="$(prop SING_BOX_VERSION)"
+SING_BOX_COMMIT="$(prop SING_BOX_COMMIT)"
+GO_VERSION="$(prop GO_VERSION)"
 GOMOBILE_VERSION="$(prop GOMOBILE_VERSION)"
 NDK_VERSION="$(prop NDK_VERSION)"
 ANDROID_API="$(prop ANDROID_API)"
@@ -21,11 +24,23 @@ TAGS="$(prop TAGS)"
 SRC="${SING_BOX_SRC:-$ROOT/build/sing-box}"
 OUT="$ROOT/app/libs/libbox.aar"
 
-if [ ! -d "$SRC/.git" ]; then
+src_commit() { git -C "$SRC" rev-parse HEAD 2>/dev/null || true; }
+
+# 自己管理的源码目录：没有、或还停在上一个版本时重新拉取。
+# 只看目录存在就用的话，升级版本号之后会把旧源码编译成"新版本"
+if [ -z "${SING_BOX_SRC:-}" ] && [ "$(src_commit)" != "$SING_BOX_COMMIT" ]; then
   echo ">> 拉取 sing-box v$SING_BOX_VERSION"
   rm -rf "$SRC"
   git clone --depth 1 -b "v$SING_BOX_VERSION" https://github.com/SagerNet/sing-box "$SRC"
 fi
+if [ "$(src_commit)" != "$SING_BOX_COMMIT" ]; then
+  echo "!! $SRC 不是 v$SING_BOX_VERSION（应为 $SING_BOX_COMMIT，实际 $(src_commit)）" >&2
+  exit 1
+fi
+
+# 固定 Go 工具链：本机装的是别的版本时由 go 命令自动下载这一版，本地与 CI 编出来的一致
+export GOTOOLCHAIN="go$GO_VERSION"
+echo ">> $(go version)"
 
 # Android SDK / NDK
 : "${ANDROID_HOME:=${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
@@ -58,9 +73,14 @@ gomobile bind -v \
   -androidapi "$ANDROID_API" \
   -javapkg=io.nekohasekai \
   -libname=box \
+  -trimpath \
+  -buildvcs=false \
   -ldflags "$LDFLAGS" \
   -tags "$TAGS" \
   ./experimental/libbox
 
+echo ">> 命令行版（校验配置用）"
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" -tags "$TAGS" -o "$ROOT/build/sing-box-cli" ./cmd/sing-box
+
 rm -f "$ROOT/app/libs/libbox-sources.jar" "${OUT%.aar}-sources.jar"
-ls -lh "$OUT"
+ls -lh "$OUT" "$ROOT/build/sing-box-cli"

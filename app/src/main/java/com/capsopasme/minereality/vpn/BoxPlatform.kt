@@ -121,6 +121,9 @@ class BoxPlatform(
 
     override fun underNetworkExtension(): Boolean = false
 
+    /** 1.14.9 新增：苹果 App Store 版的限制，安卓上固定为 false。 */
+    override fun underAppStore(): Boolean = false
+
     override fun includeAllNetworks(): Boolean = false
 
     /** 不使用 Wi-Fi 规则，避免申请定位权限。 */

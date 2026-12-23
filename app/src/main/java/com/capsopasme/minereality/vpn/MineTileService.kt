@@ -40,6 +40,7 @@ class MineTileService : TileService() {
     /** 刚变成"已连接"的宽限期结束时再核对一次 VPN 网络。 */
     private val graceEnded = Runnable { refresh() }
     private var hasNode = true
+    private var hasTarget = true
     private var killSwitchActive = false
 
     override fun onTileAdded() {
@@ -62,7 +63,9 @@ class MineTileService : TileService() {
     }
 
     private fun loadLocalState() {
-        hasNode = Store.load(this).selected != null
+        val profile = Store.load(this)
+        hasNode = profile.selected != null
+        hasTarget = profile.settings.hasTarget
         killSwitchActive = KillSwitch.isActive(this)
     }
 
@@ -89,8 +92,9 @@ class MineTileService : TileService() {
     }
 
     private fun requestStart() {
-        if (Store.load(this).selected == null || VpnService.prepare(this) != null) {
-            // 没有节点或没有 VPN 授权：打开应用，完成后自动连接。
+        val profile = Store.load(this)
+        if (profile.selected == null || !profile.settings.hasTarget || VpnService.prepare(this) != null) {
+            // 没有节点、没有选应用或没有 VPN 授权：打开应用处理。
             openApp(connect = true)
             return
         }
@@ -150,6 +154,7 @@ class MineTileService : TileService() {
             else -> recentError().let { err ->
                 when {
                     !hasNode -> "未导入节点"
+                    !hasTarget -> "未选择应用"
                     killSwitchActive -> "断网保护中"
                     // 例如后台启动被系统拒绝：主页不在前台时没人显示这个错误，磁贴替它显示一会儿。
                     // 错误信息可能含服务器地址，锁屏时只显示概括。

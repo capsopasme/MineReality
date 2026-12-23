@@ -24,13 +24,14 @@ CI（GitHub Actions）会自动编译 libbox 并打包 APK，产物在每次运�
 | `KEY_ALIAS` | 密钥别名 |
 | `KEY_PASSWORD` | 密钥密码 |
 
-未设置时 APK 使用 debug 签名，可以安装测试，但与正式签名版本不能互相覆盖安装。
+未设置时 release 构建直接失败，不会退回 debug 签名（遥控接口靠签名鉴权，debug 签名人人都有）。
 
 本地构建：
 
 ```sh
-scripts/build-libbox.sh      # 需要 Go、JDK 17+、Android SDK 与 NDK 28.0.13004108
-./gradlew assembleRelease
+scripts/build-libbox.sh      # 需要 Go 1.21+、JDK 17+、Android SDK 与 NDK 28.0.13004108；Go 工具链会自动切到固定版本
+./gradlew testReleaseUnitTest && scripts/check-config.sh   # 用同版本内核校验生成的配置
+./gradlew assembleRelease    # 没有发布签名、只想本地试装时加 -PallowDebugSigning=true
 ```
 
 ## 许可证

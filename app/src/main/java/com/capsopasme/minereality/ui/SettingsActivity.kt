@@ -6,8 +6,6 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -32,11 +30,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.capsopasme.minereality.core.LogRedactor
 import com.capsopasme.minereality.data.Settings
 import com.capsopasme.minereality.data.Store
 import com.capsopasme.minereality.vpn.BackgroundExemption
 import com.capsopasme.minereality.vpn.BoxFiles
 import com.capsopasme.minereality.vpn.KillSwitch
+import com.capsopasme.minereality.vpn.PrivateDns
 import java.io.RandomAccessFile
 
 /**
@@ -47,9 +47,9 @@ class SettingsActivity : ComponentActivity() {
     private var settings by mutableStateOf(Settings())
     private var initial = Settings()
     private var ignoringBattery by mutableStateOf(false)
-    private var strictPrivateDns by mutableStateOf<String?>(null)
-    /** 私人 DNS 为「自动」且可能生效（见 [detectAutoPrivateDns]）。 */
-    private var autoPrivateDns by mutableStateOf(false)
+    private var privateDns by mutableStateOf<PrivateDns.Mode>(PrivateDns.Mode.Off)
+    private var privateDnsBusy by mutableStateOf(false)
+    private var privateDnsMessage by mutableStateOf<String?>(null)
     private var exemptionBusy by mutableStateOf(false)
     private var exemptionMessage by mutableStateOf<String?>(null)
     private var killSwitchBusy by mutableStateOf(false)
@@ -60,6 +60,7 @@ class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        setRecentsScreenshotEnabled(false) // 内核日志可能在屏幕上：不进最近任务的缩略图，主动截屏不受影响
         settings = Store.load(this).settings
         initial = settings
         client = VpnClient(applicationContext) { }
@@ -76,17 +77,22 @@ class SettingsActivity : ComponentActivity() {
         pageResumed = true
         // 从系统设置返回时刷新状态
         ignoringBattery = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
-        strictPrivateDns = detectStrictPrivateDns()
-        autoPrivateDns = strictPrivateDns == null && detectAutoPrivateDns()
+        privateDns = PrivateDns.mode(this)
     }
 
     override fun onPause() {
         super.onPause()
         pageResumed = false
-        if (settings != initial) {
-            initial = settings
-            client.reload()
-        }
+        applyChanges()
+    }
+
+    private fun applyChanges() {
+        if (settings == initial) return
+        val debugTurnedOff = initial.debugLog && !settings.debugLog
+        initial = settings
+        client.reload()
+        // 正在运行时由服务在重载中重新开始日志；没在运行就没人处理，访问记录会一直留到下次连接
+        if (debugTurnedOff && !client.serviceRunning()) runCatching { BoxFiles.logFile(this).delete() }
     }
 
     override fun onStop() {
@@ -105,37 +111,19 @@ class SettingsActivity : ComponentActivity() {
         return true
     }
 
-    /**
-     * 严格模式的私人 DNS：白名单应用的查询由系统以 DoT 直接发给该服务器（经隧道），
-     * 不经过本应用的远端 DNS。返回服务器名用于提示。
-     */
-    private fun detectStrictPrivateDns(): String? {
-        val cm = getSystemService(ConnectivityManager::class.java)
-        @Suppress("DEPRECATION")
-        val networks = cm.allNetworks
-        return networks.firstNotNullOfOrNull { cm.getLinkProperties(it)?.privateDnsServerName }
-    }
-
-    /**
-     * 「自动」模式的私人 DNS：当前网络的 DNS 支持加密（DoT）时，系统以 AID_DNS 身份代发加密查询。
-     * 断网保护按应用 UID 拦截，拦不住这部分——VPN 意外断开后，白名单应用的域名会发给当前网络的解析器。
-     * 设置项读不到时（系统限制），退回看底层网络上私人 DNS 是否正在生效。
-     */
-    private fun detectAutoPrivateDns(): Boolean {
-        val mode = runCatching { SystemSettings.Global.getString(contentResolver, "private_dns_mode") }
-        // 未设置（null）即系统默认的「自动」
-        if (mode.isSuccess) {
-            val m = mode.getOrNull()
-            if (m == null || m == "opportunistic") return true
-            if (m == "off") return false
-        }
-        val cm = getSystemService(ConnectivityManager::class.java)
-        @Suppress("DEPRECATION")
-        val networks = cm.allNetworks
-        return networks.any { n ->
-            cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
-                cm.getLinkProperties(n)?.isPrivateDnsActive == true
-        }
+    /** 用 root 关闭系统的私人 DNS。只在用户点击时执行。 */
+    private fun turnOffPrivateDns() {
+        if (privateDnsBusy) return
+        privateDnsBusy = true
+        privateDnsMessage = null
+        Thread({
+            val r = PrivateDns.turnOff()
+            runOnUiThread {
+                privateDnsBusy = false
+                // 以命令结果为准：系统把改动应用到各网络要一小会儿，马上去读可能还是旧状态
+                if (r.ok) privateDns = PrivateDns.Mode.Off else privateDnsMessage = r.message
+            }
+        }, "private-dns-off").start()
     }
 
     /** 用 root 把本应用加回系统 Doze 白名单（HyperOS 电量管家会定期移出）。 */
@@ -170,10 +158,7 @@ class SettingsActivity : ComponentActivity() {
                     update { it.copy(killSwitch = on) }
                     if (!r.ok) killSwitchMessage = r.message
                     // root 检查最长 10 秒：结果回来时用户可能已经离开本页（onPause 那次重载已经过去），这里补上
-                    if (!pageResumed && settings != initial) {
-                        initial = settings
-                        client.reload()
-                    }
+                    if (!pageResumed) applyChanges()
                 }
             }
         }, "killswitch-toggle").start()
@@ -220,27 +205,12 @@ class SettingsActivity : ComponentActivity() {
 
     /**
      * 复制出去的日志会进入输入法和系统的剪贴板历史，甚至被同步到其他设备：
-     * 抹掉节点的服务器地址、UUID、公钥和 short id，并把剪贴内容标为敏感（不显示预览、不进历史）。
+     * 先脱敏（见 [LogRedactor]），并把剪贴内容标为敏感（不显示预览、不进历史）。
      */
     private fun copyText(text: String) {
-        val clip = ClipData.newPlainText("MineReality log", redact(text))
+        val clip = ClipData.newPlainText("MineReality log", LogRedactor.redact(text, Store.load(this).nodes))
         clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
         getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
-    }
-
-    private fun redact(text: String): String {
-        val secrets = buildList {
-            for (n in Store.load(this@SettingsActivity).nodes) {
-                add(n.uuid to "<uuid>")
-                add(n.publicKey to "<pbk>")
-                add(n.server to "<server>")
-                add(n.sni to "<sni>")
-                if (n.shortId.length >= 4) add(n.shortId to "<sid>")
-            }
-        }.filter { it.first.isNotBlank() }.sortedByDescending { it.first.length }
-        var out = text
-        for ((value, mask) in secrets) out = out.replace(value, mask, ignoreCase = true)
-        return out
     }
 
     @Composable
@@ -275,14 +245,7 @@ class SettingsActivity : ComponentActivity() {
                     settings.ipv6,
                 ) { v -> update { it.copy(ipv6 = v) } }
                 Hairline(inset = 0.dp)
-                strictPrivateDns?.let { server ->
-                    Note(
-                        "私人 DNS 为严格模式（$server）：白名单应用的域名查询会经隧道直接发给它，不经过本应用的远端 DNS；" +
-                            "VPN 意外断开时，断网保护也拦不住这部分查询（加密连接由系统发出，所有应用共用）。" +
-                            "建议在系统设置里把私人 DNS 改为「关闭」（「自动」在 VPN 意外断开时同样拦不住）。",
-                        warn = true,
-                    )
-                }
+                PrivateDnsNote()
 
                 SectionLabel("断网保护")
                 Hairline(inset = 0.dp)
@@ -293,14 +256,8 @@ class SettingsActivity : ComponentActivity() {
                 ) { v -> setKillSwitch(v) }
                 Hairline(inset = 0.dp)
                 killSwitchMessage?.let { Note(it, warn = true) }
-                if (settings.killSwitch && autoPrivateDns) {
-                    Note(
-                        "私人 DNS 为「自动」：当前网络的 DNS 支持加密时，系统会代发加密查询，VPN 意外断开后断网保护拦不住这部分，" +
-                            "白名单应用的域名会发给当前网络的解析器。建议在系统设置里把私人 DNS 改为「关闭」。",
-                        warn = true,
-                    )
-                }
-                Note("建议同时打开下方「始终开启的 VPN」，进程被结束后由系统立即重连。开机到连上之前的几秒不受保护。")
+                Note("建议同时打开下方「始终开启的 VPN」，进程被结束后由系统立即重连。开机到连上之前的几秒不受保护。" +
+                    "卸载本应用前请先断开 VPN，否则白名单应用会一直断网到下次重启。")
 
                 SectionLabel("TCP 保活间隔")
                 Segmented(listOf(0, 5, 10, 15, 30), settings.keepAliveMinutes, { if (it == 0) "关闭" else "$it 分钟" }) { m ->
@@ -352,7 +309,7 @@ class SettingsActivity : ComponentActivity() {
                 Hairline(inset = 0.dp)
                 SwitchRow(
                     "详细日志",
-                    "仅排查问题时打开，会增加耗电；离开本页后生效",
+                    "仅排查问题时打开：会增加耗电，并记下访问过的域名。离开本页后生效，关闭时清除",
                     settings.debugLog,
                 ) { v -> update { it.copy(debugLog = v) } }
                 Hairline()
@@ -379,6 +336,28 @@ class SettingsActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    /** 私人 DNS 没关时的提示和一键关闭。自动模式只有开着断网保护时才有影响。 */
+    @Composable
+    private fun PrivateDnsNote() {
+        val text = when (val mode = privateDns) {
+            PrivateDns.Mode.Off -> return
+            is PrivateDns.Mode.Strict ->
+                "私人 DNS 为严格模式（${mode.server}）：白名单应用的域名查询直接发给它，不经过本应用的远端 DNS；" +
+                    "VPN 意外断开时，断网保护也拦不住这部分查询"
+            PrivateDns.Mode.Auto -> {
+                if (!settings.killSwitch) return
+                "私人 DNS 为「自动」：VPN 意外断开后，系统代发的加密查询断网保护拦不住，白名单应用的域名会发给当前网络的解析器"
+            }
+        }
+        Note("$text。建议关闭。", warn = true)
+        DetailRow(
+            "关闭私人 DNS（需要 root）",
+            if (privateDnsBusy) "正在执行…" else privateDnsMessage ?: "对所有应用生效，随时可以在系统设置里改回来",
+            warn = privateDnsMessage != null,
+            onClick = ::turnOffPrivateDns,
+        )
     }
 
     @Composable
