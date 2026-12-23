@@ -277,12 +277,13 @@ class AppsActivity : ComponentActivity() {
                     confirmGlobal = false
                 },
             ) {
+                val effect = if (chinaDirect) {
+                    "手机上所有应用都走代理：国内 IP 直连，其余从节点的境外 IP 访问。银行、支付等应用用到境外线路时，可能触发风控。"
+                } else {
+                    "「国内网站」现在设为拦截：微信、支付宝、银行等国内应用会连不上网。需要的话，先到「设置」里改成直连。"
+                }
                 Text(
-                    if (chinaDirect) {
-                        "手机上所有应用都走代理：国内 IP 直连，其余从节点的境外 IP 访问。银行、支付等应用用到境外线路时，可能触发风控。"
-                    } else {
-                        "「国内网站」现在设为拦截：微信、支付宝、银行等国内应用会连不上网。需要的话，先到「设置」里改成直连。"
-                    } + "已勾选的应用会保留，关闭后恢复。",
+                    "$effect\n\n已勾选的应用会保留，关闭后恢复。",
                     style = Type.body,
                     color = p.text2,
                 )
