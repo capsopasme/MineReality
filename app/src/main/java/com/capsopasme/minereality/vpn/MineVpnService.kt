@@ -397,7 +397,7 @@ class MineVpnService : VpnService() {
         if (restart) log.delete()
         logNodeId = node.id
         logDebug = settings.debugLog
-        return ConfigBuilder.build(node, settings, log.path)
+        return ConfigBuilder.build(node, settings, log.path, ChinaIpList.install(this).path)
     }
 
     /**

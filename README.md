@@ -6,6 +6,7 @@
 - 目标设备：小米 13 / HyperOS 3（Android 16），arm64-v8a，minSdk 33
 - 分应用白名单（系统内核分流，白名单外流量不进 VPN）
 - 状态栏快捷开关磁贴
+- 防回国流量：走代理的应用访问国内 IP 时默认拦截，可改为直连；只看目标 IP，不受 ECH / QUIC 分片影响（见 docs/PLAN.md §17）
 - 断网保护（root）：VPN 意外断开时白名单应用断网，不会直连（见 docs/PLAN.md §12）
 - 可被 [Assistant](https://github.com/capsopasme/Assistant) 用语音打开 / 关闭（root 遥控入口，见 docs/PLAN.md §11）
 
@@ -31,6 +32,7 @@ CI（GitHub Actions）会自动编译 libbox 并打包 APK，产物在每次运�
 ```sh
 scripts/build-libbox.sh      # 需要 Go 1.21+、JDK 17+、Android SDK 与 NDK 28.0.13004108；Go 工具链会自动切到固定版本
 ./gradlew testReleaseUnitTest && scripts/check-config.sh   # 用同版本内核校验生成的配置
+scripts/update-geoip.sh      # 发新版本前更新国内 IP 列表（App 自己不联网更新）
 ./gradlew assembleRelease    # 没有发布签名、只想本地试装时加 -PallowDebugSigning=true
 ```
 
