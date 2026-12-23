@@ -10,7 +10,12 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import io.nekohasekai.libbox.InterfaceUpdateListener
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * 跟踪系统默认（底层）网络，通知 sing-box 切换出站接口。
@@ -23,8 +28,10 @@ import java.net.NetworkInterface
  * - 新网络刚出现时网卡可能还没就绪：在监听线程上延迟重试，不睡眠、不阻塞任何线程。
  * - 网络事件去抖 [DEBOUNCE_MS]：Wi-Fi 边缘、双通道切换时成串到来的 onLost/onAvailable/地址变化只处理最后一次，
  *   不会连续重置连接。内核启动时的那次同步回调（[setListener]）不去抖。
- * - 同一网卡上换了网络或 IPv4 地址：sing-box 只按网卡名+序号判断，会忽略这次通知，
+ * - 同一网卡上换了网络、IPv4 地址或 IPv6 前缀：sing-box 只按网卡名+序号判断，会忽略这次通知，
  *   由 [onSameInterfaceChange] 让服务主动重置连接。
+ * - 不调用 setUnderlyingNetworks：出站 socket 只做 protect、不绑定到某个 Network，
+ *   此时系统默认就让 VPN 跟随当前默认网络（计费、断网状态即时同步）；自己设置反而会带上去抖的延迟。
  *
  * @param onSameInterfaceChange 在监听线程调用，调用方自行切到自己的线程。
  */
@@ -34,8 +41,11 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
     private val handler = Handler(thread.looper)
 
     @Volatile
-    var defaultNetwork: Network? = null
-        private set
+    private var defaultNetwork: Network? = null
+
+    /** 只用来等待/唤醒 [awaitDefaultNetwork]，持锁期间不调用任何外部代码。 */
+    private val networkLock = ReentrantLock()
+    private val networkArrived = networkLock.newCondition()
 
     // 与上游客户端一致：不加锁（内核在持有自身锁时回调这里，加锁有死锁风险），
     // 去重字段只是优化，偶发竞争最多多通知一次。
@@ -44,8 +54,9 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
     @Volatile private var lastIndex = -2
     @Volatile private var lastNetwork: Network? = null
     @Volatile private var lastAddresses: Set<String> = emptySet()
-    /** 只用于判断要不要重置连接：IPv6 临时地址轮换不算（见 [attempt]）。 */
+    /** 这两个只用于判断要不要重置连接：IPv6 临时地址轮换不算（见 [attempt]）。 */
     @Volatile private var lastV4: Set<String> = emptySet()
+    @Volatile private var lastPrefixes: Set<String> = emptySet()
     private var registered = false
 
     // 只在监听线程访问
@@ -73,7 +84,7 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            defaultNetwork = network
+            setDefaultNetwork(network)
             onNetworkEvent()
         }
 
@@ -84,7 +95,7 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
 
         override fun onLost(network: Network) {
             if (network == defaultNetwork) {
-                defaultNetwork = null
+                setDefaultNetwork(null)
                 onNetworkEvent()
             }
         }
@@ -94,9 +105,11 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
     fun start() {
         if (registered) return
         // 此时自己的 TUN 还没建立，但若有别的 VPN 刚被接管还没拆除，activeNetwork 会是它：不能当成底层网络
-        defaultNetwork = connectivity.activeNetwork?.takeUnless { n ->
-            connectivity.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != false
-        }
+        setDefaultNetwork(
+            connectivity.activeNetwork?.takeUnless { n ->
+                connectivity.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != false
+            },
+        )
         connectivity.registerBestMatchingNetworkCallback(request, callback, handler)
         registered = true
     }
@@ -114,6 +127,24 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
     fun quit() {
         stop()
         thread.quitSafely()
+    }
+
+    private fun setDefaultNetwork(network: Network?) = networkLock.withLock {
+        defaultNetwork = network
+        if (network != null) networkArrived.signalAll()
+    }
+
+    /** 当前默认网络；此刻没有就最多等 [timeoutMs]。会阻塞，不要在监听线程或主线程调用。 */
+    fun awaitDefaultNetwork(timeoutMs: Long): Network? {
+        defaultNetwork?.let { return it }
+        var left = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        networkLock.withLock {
+            while (defaultNetwork == null) {
+                if (left <= 0) return null
+                left = networkArrived.awaitNanos(left)
+            }
+            return defaultNetwork
+        }
     }
 
     /**
@@ -148,6 +179,7 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
         lastNetwork = null
         lastAddresses = emptySet()
         lastV4 = emptySet()
+        lastPrefixes = emptySet()
     }
 
     /** @return false 表示默认网络的网卡还没就绪，需要稍后重试。 */
@@ -161,6 +193,7 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
                 lastNetwork = null
                 lastAddresses = emptySet()
                 lastV4 = emptySet()
+                lastPrefixes = emptySet()
                 l.updateDefaultInterface("", -1, false, false)
             }
             return true
@@ -172,14 +205,19 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
         val all = link.linkAddresses.map { it.address }
         val v4 = all.filterIsInstance<java.net.Inet4Address>().mapTo(HashSet()) { it.hostAddress.orEmpty() }
         val addresses = v4.ifEmpty { all.mapTo(HashSet()) { it.hostAddress.orEmpty() } }
+        // IPv6 只看 /64 前缀：临时地址轮换只变后 64 位。原来的前缀一个都不剩才算换了地址
+        // （光猫重新拨号、运营商重新分配），走旧地址的连接已经不可能再收到回包。
+        val prefixes = globalPrefixes(all)
+        val renumbered = prefixesReplaced(lastPrefixes, prefixes)
+        // 前缀短暂消失时保留旧值，等新前缀出现再比较：不会漏掉，也不会重置两次
+        lastPrefixes = if (network == lastNetwork) prefixes.ifEmpty { lastPrefixes } else prefixes
         // 只有"真的换了网络"才通知：网络对象、网卡或地址变化。
         // 换 Wi-Fi 热点时网卡名不变但网络对象变了，也必须通知。
-        val changed = network != lastNetwork || name != lastName || index != lastIndex || addresses != lastAddresses
+        val changed = network != lastNetwork || name != lastName || index != lastIndex || addresses != lastAddresses || renumbered
         if (force || changed) {
-            // 网卡名和序号都没变，只是换了网络对象或 IPv4 地址：内核会忽略这次通知，需要额外重置连接。
-            // 纯 IPv6 网络上只认网络对象变化（地址集合里只有会轮换的 IPv6 地址）。
+            // 网卡名和序号都没变，只是换了网络对象或地址：内核会忽略这次通知，需要额外重置连接。
             val sameInterface = !force && lastIndex >= 0 && name == lastName && index == lastIndex &&
-                (network != lastNetwork || v4 != lastV4)
+                (network != lastNetwork || v4 != lastV4 || renumbered)
             lastName = name
             lastIndex = index
             lastNetwork = network
@@ -197,5 +235,16 @@ class NetworkMonitor(context: Context, private val onSameInterfaceChange: () -> 
         private const val MAX_RETRIES = 10
         private const val RETRY_DELAY_MS = 100L
         private const val DEBOUNCE_MS = 400L
+
+        /** 公网 IPv6 地址的 /64 前缀（十六进制）。链路本地、fc00::/7 等不算。 */
+        internal fun globalPrefixes(addresses: List<InetAddress>): Set<String> =
+            addresses.filterIsInstance<Inet6Address>()
+                .map { it.address }
+                .filter { it[0].toInt() and 0xe0 == 0x20 } // 2000::/3
+                .mapTo(HashSet()) { a -> a.take(8).joinToString("") { "%02x".format(it) } }
+
+        /** 之前有前缀、现在也有，但没有一个是之前的。 */
+        internal fun prefixesReplaced(before: Set<String>, now: Set<String>): Boolean =
+            before.isNotEmpty() && now.isNotEmpty() && now.none { it in before }
     }
 }

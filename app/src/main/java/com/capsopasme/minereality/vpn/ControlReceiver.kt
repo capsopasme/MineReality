@@ -8,6 +8,7 @@ import android.net.VpnService
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.capsopasme.minereality.core.LogRedactor
 import com.capsopasme.minereality.data.Store
 import org.json.JSONObject
 
@@ -55,7 +56,10 @@ class ControlReceiver : BroadcastReceiver() {
                 }
             }
         }
-        if (Store.load(app).selected == null) return call.finish(RESULT_NO_NODE)
+        val profile = Store.load(app)
+        if (profile.selected == null) return call.finish(RESULT_NO_NODE)
+        // 不新增结果码：调用方（Assistant）按现有的几个来处理。按失败返回，原因在 error 里
+        if (!profile.settings.hasTarget) return call.finish(RESULT_FAILED, "还没有选择要代理的应用")
         if (VpnService.prepare(app) != null) return call.finish(RESULT_NOT_AUTHORIZED)
         val since = VpnStatus.version
         // 正在断开时收到"开"：服务会先断开再连接，中间那一次 STOPPED 不算失败。
@@ -140,10 +144,12 @@ class ControlReceiver : BroadcastReceiver() {
             done = true
             listener?.let { VpnStatus.removeListener(it) }
             timeout?.let { main.removeCallbacks(it) }
+            // 内核报错可能带节点地址，不交给调用方
+            val message = LogRedactor.redact(error ?: VpnStatus.error.orEmpty(), Store.load(app).nodes)
             val data = JSONObject()
                 .put("state", stateName(VpnStatus.effectiveState(app))) // 与磁贴一致
                 .put("node", VpnStatus.nodeName)
-                .put("error", error ?: VpnStatus.error.orEmpty())
+                .put("error", message)
                 .put("killSwitch", KillSwitch.isActive(app))
             pending.setResult(resultCode, data.toString(), null)
             pending.finish()

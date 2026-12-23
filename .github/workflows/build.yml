@@ -33,7 +33,9 @@ jobs:
         id: aar-cache
         uses: actions/cache@v4
         with:
-          path: app/libs/libbox.aar
+          path: |
+            app/libs/libbox.aar
+            build/sing-box-cli
           key: libbox-${{ hashFiles('libbox.properties', 'scripts/build-libbox.sh') }}
 
       - name: Checkout sing-box v${{ steps.libbox.outputs.SING_BOX_VERSION }}
@@ -48,7 +50,7 @@ jobs:
         if: steps.aar-cache.outputs.cache-hit != 'true'
         uses: actions/setup-go@v6
         with:
-          go-version-file: build/sing-box/go.mod
+          go-version: ${{ steps.libbox.outputs.GO_VERSION }}
           cache-dependency-path: build/sing-box/go.sum
 
       - name: Setup JDK 17 (gomobile)
@@ -87,8 +89,16 @@ jobs:
             echo "$KEYSTORE_BASE64" | base64 -d > app/release.keystore
             echo "使用发布签名"
           else
-            echo "::warning::未设置 KEYSTORE_BASE64，APK 使用 debug 签名"
+            echo "::error::未设置 KEYSTORE_BASE64，无法打包 release（不再退回 debug 签名）"
+            exit 1
           fi
+
+      # 单元测试会把各种设置组合下的配置写出来，再交给同版本的内核校验：
+      # 以后升级内核时，上游改了写法会在这里直接失败，而不是装到手机上才连不上
+      - name: Test
+        run: |
+          ./gradlew --no-daemon testReleaseUnitTest
+          bash scripts/check-config.sh
 
       - name: Assemble release
         env:

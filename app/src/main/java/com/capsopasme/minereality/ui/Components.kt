@@ -44,6 +44,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -139,7 +140,7 @@ fun GlyphButton(glyph: Glyph, description: String, onClick: () -> Unit) {
 
 /** 顶部右侧的文字操作。 */
 @Composable
-fun TextAction(text: String, enabled: Boolean = true, color: Color? = null, onClick: () -> Unit) {
+fun TextAction(text: String, enabled: Boolean = true, color: Color? = null, style: TextStyle = Type.bodyMedium, onClick: () -> Unit) {
     val p = LocalPalette.current
     Box(
         Modifier
@@ -149,7 +150,7 @@ fun TextAction(text: String, enabled: Boolean = true, color: Color? = null, onCl
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, style = Type.bodyMedium, color = if (!enabled) p.text3 else color ?: p.text)
+        Text(text, style = style, color = if (!enabled) p.text3 else color ?: p.text)
     }
 }
 

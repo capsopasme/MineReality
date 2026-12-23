@@ -6,10 +6,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/** 用户可调的运行参数（M2/M4 再加界面）。 */
+/** 用户可调的运行参数。 */
 data class Settings(
-    /** 白名单包名；为空时全局代理（仅 M1 过渡用，M2 起默认要求选择应用）。 */
+    /** 白名单包名。为空且没有打开 [globalProxy] 时不允许连接（见 [hasTarget]）。 */
     val allowedApps: Set<String> = emptySet(),
+    /**
+     * 代理全部应用。必须由用户明确打开：以前用"白名单为空"表示全局，新装后直接连接、
+     * 误点「清空」或配置损坏重置，都会让银行、支付、政务应用也从境外出口访问。
+     */
+    val globalProxy: Boolean = false,
     /** 服务端支持 IPv6 时才打开；关闭时 IPv6 进入 TUN 后立即拒绝，DNS 只返回 IPv4。 */
     val ipv6: Boolean = false,
     /** 屏蔽 UDP 443，迫使应用从 QUIC 回落到 TCP。 */
@@ -30,8 +35,12 @@ data class Settings(
      */
     val killSwitch: Boolean = false,
 ) {
+    /** 有没有要代理的对象。没有时不建立 VPN。 */
+    val hasTarget: Boolean get() = globalProxy || allowedApps.isNotEmpty()
+
     fun toJson(): JSONObject = JSONObject()
         .put("allowedApps", JSONArray(allowedApps.sorted()))
+        .put("globalProxy", globalProxy)
         .put("ipv6", ipv6)
         .put("blockQuic", blockQuic)
         .put("bypassLan", bypassLan)
@@ -45,6 +54,7 @@ data class Settings(
             val apps = o.optJSONArray("allowedApps")
             return Settings(
                 allowedApps = buildSet { if (apps != null) for (i in 0 until apps.length()) add(apps.getString(i)) },
+                globalProxy = o.optBoolean("globalProxy", false),
                 ipv6 = o.optBoolean("ipv6", false),
                 blockQuic = o.optBoolean("blockQuic", true),
                 bypassLan = o.optBoolean("bypassLan", true),

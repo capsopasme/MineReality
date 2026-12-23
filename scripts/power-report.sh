@@ -22,7 +22,10 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
+# 中间文件里有全机的应用与唤醒记录：只给 root 读，用完即删
+umask 077
 mkdir -p "$STATE"
+chmod 700 "$STATE"
 
 uid_of() {
   # Android 12 起 dumpsys 输出 appId=，旧版本是 userId=
@@ -96,6 +99,7 @@ case "$1" in
         echo
       done
     } | tee "$out"
+    rm -f "$STATE/bs.txt"
     echo "报告已保存：$out"
     ;;
 

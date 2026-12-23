@@ -16,6 +16,7 @@ import com.capsopasme.minereality.BuildConfig
 import com.capsopasme.minereality.IVpnCallback
 import com.capsopasme.minereality.IVpnService
 import com.capsopasme.minereality.core.ConfigBuilder
+import com.capsopasme.minereality.core.LogRedactor
 import com.capsopasme.minereality.data.Settings
 import com.capsopasme.minereality.data.Store
 import io.nekohasekai.libbox.CommandServer
@@ -67,6 +68,8 @@ class MineVpnService : VpnService() {
         // 同一网卡上换了网络或 IPv4 地址（例如换 Wi-Fi 热点）：内核按网卡名+序号判断，不会自己重置，这里补上
         monitor = NetworkMonitor(this) { post { resetNetworkInternal() } }
         platform = BoxPlatform(this, monitor, LocalResolver(monitor))
+        // 上一次若在内核启动途中被强杀，finally 没机会执行，明文配置快照会留到现在
+        post { removeConfigSnapshot() }
     }
 
     /**
@@ -203,6 +206,8 @@ class MineVpnService : VpnService() {
             )
             val profile = Store.load(this)
             val node = profile.selected ?: throw IllegalStateException("还没有节点，请先导入")
+            // 界面、磁贴、遥控都会先拦；这里兜住"始终开启的 VPN"和进程重建
+            check(profile.settings.hasTarget) { NO_TARGET }
             ensureLibbox()
             // 不调用 server.start()：那只是给 CommandClient 用的 gRPC unix socket 监听，本应用不用。
             val server = CommandServer(handler, platform)
@@ -223,13 +228,10 @@ class MineVpnService : VpnService() {
             connectedAt = android.os.SystemClock.elapsedRealtime()
             setState(VpnState.STARTED, null)
             notification.update(connectedNotification())
-            // 已授权 root（开了断网保护）且被电量管家移出了 Doze 白名单：连上后顺带恢复一次，没有任何定时器
-            if (profile.settings.killSwitch) {
-                runCatching { if (!BackgroundExemption.isExempt(this)) BackgroundExemption.restore(this) }
-                    .onFailure { Log.w(TAG, "restore background exemption", it) }
-            }
+            watchLogSize(profile.settings.debugLog)
+            if (profile.settings.killSwitch) restoreExemption()
         } catch (e: Throwable) {
-            Log.e(TAG, "start failed", e)
+            logFailure("start failed", e)
             fail(e.message ?: e.javaClass.simpleName)
         }
     }
@@ -240,6 +242,11 @@ class MineVpnService : VpnService() {
         try {
             val profile = Store.load(this)
             val node = profile.selected ?: throw IllegalStateException("没有可用节点")
+            if (!profile.settings.hasTarget) {
+                // 白名单被清空：没有要代理、也没有要保护的应用了，按手动断开处理（连同断网保护一起解除）
+                stopInternal("没有选择要代理的应用，已断开")
+                return
+            }
             try {
                 server.startOrReloadService(buildConfig(node, profile.settings, fresh = false), overrides(profile.settings))
             } finally {
@@ -251,9 +258,10 @@ class MineVpnService : VpnService() {
             // 重建 tun 时系统可能换一个新的 VPN 网络，同样等它登记好
             if (!VpnNetworks.awaitOwnVpn(this)) Log.w(TAG, "VPN network not visible after reload")
             notification.update(connectedNotification())
+            watchLogSize(profile.settings.debugLog)
             setState(VpnState.STARTED, null)
         } catch (e: Throwable) {
-            Log.e(TAG, "reload failed", e)
+            logFailure("reload failed", e)
             fail(e.message ?: e.javaClass.simpleName)
         }
     }
@@ -324,7 +332,7 @@ class MineVpnService : VpnService() {
             return
         }
         val own = android.os.Process.myUid()
-        val uids = if (settings.allowedApps.isEmpty()) {
+        val uids = if (settings.globalProxy) {
             null
         } else {
             val apps = settings.allowedApps.mapNotNullTo(sortedSetOf<Int>()) { pkg ->
@@ -348,7 +356,20 @@ class MineVpnService : VpnService() {
         withStopAction = true,
     )
 
+    /**
+     * 已授权 root（开了断网保护）且被电量管家移出了 Doze 白名单：连上后顺带恢复一次，没有任何定时器。
+     * 放到单独的线程：su 响应慢时（最长 10 秒）控制线程不必等它，紧接着的"断开"能立刻拆掉 VPN。
+     */
+    private fun restoreExemption() {
+        val app = applicationContext
+        Thread({
+            runCatching { if (!BackgroundExemption.isExempt(app)) BackgroundExemption.restore(app) }
+                .onFailure { Log.w(TAG, "restore background exemption", it) }
+        }, "restore-exemption").apply { isDaemon = true }.start()
+    }
+
     private fun teardown() {
+        watchLogSize(false)
         unregisterIdleReceiver()
         commandServer?.let { server ->
             runCatching { server.closeService() }.onFailure { Log.w(TAG, "closeService", it) }
@@ -380,6 +401,36 @@ class MineVpnService : VpnService() {
     }
 
     /**
+     * 日志超过上限就原地清空（内核以追加方式打开，清空后接着从头写，不需要重载）。
+     * 平时只记错误、写得很慢，不设定时器，搭休眠切换的便车检查；
+     * 详细日志写得快，只在打开期间每 [LOG_CHECK_MS] 看一次（Handler 按亮屏/运行时间计时，不会唤醒设备）。
+     */
+    private fun trimLog() {
+        val log = BoxFiles.logFile(this)
+        if (log.length() <= LOG_MAX_BYTES) return
+        runCatching { java.io.RandomAccessFile(log, "rw").use { it.setLength(0) } }
+            .onFailure { Log.w(TAG, "trim log", it) }
+    }
+
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val logCheck = object : Runnable {
+        override fun run() {
+            post { trimLog() }
+            main.postDelayed(this, LOG_CHECK_MS)
+        }
+    }
+
+    private fun watchLogSize(debug: Boolean) {
+        main.removeCallbacks(logCheck)
+        if (debug) main.postDelayed(logCheck, LOG_CHECK_MS)
+    }
+
+    /** 内核报错里常带节点地址，写进 logcat 之前先脱敏。 */
+    private fun logFailure(what: String, e: Throwable) {
+        Log.e(TAG, "$what: " + LogRedactor.redact(e.stackTraceToString(), Store.load(this).nodes))
+    }
+
+    /**
      * 内核每次启动/重载的第一步就把完整配置（含 UUID、公钥、服务器地址）写到 `files/configuration.json`，
      * 只供崩溃报告附带。本应用不收集崩溃报告：用完即删，不留明文凭据。
      * 旧版本开过 `cache_file`，留下的 `cache.db`（全部查询过的域名）也一并删除。
@@ -397,7 +448,8 @@ class MineVpnService : VpnService() {
      */
     private fun overrides(settings: Settings) = OverrideOptions().apply {
         autoRedirect = false
-        if (settings.allowedApps.isNotEmpty()) {
+        // 不是全局模式就一定带上名单（至少有本应用自己）：名单为空在安卓上等于"全部应用"
+        if (!settings.globalProxy) {
             includePackage = StringArray((settings.allowedApps + packageName).toList())
         }
     }
@@ -453,7 +505,6 @@ class MineVpnService : VpnService() {
 
         // 分应用：由系统内核分流，白名单外的流量根本不进 TUN。
         val include = options.includePackage.toList()
-        val exclude = options.excludePackage.toList()
         if (include.isNotEmpty()) {
             var added = 0
             for (pkg in include) {
@@ -467,10 +518,6 @@ class MineVpnService : VpnService() {
             // 白名单里的应用全部卸载时，不能退化成"全部应用走 VPN"。
             if (added == 0) builder.addAllowedApplication(packageName)
             Log.i(TAG, "per-app: $added packages")
-        } else {
-            for (pkg in exclude) {
-                runCatching { builder.addDisallowedApplication(pkg) }
-            }
         }
 
         val pfd = builder.establish() ?: error("VPN 未授权或已被撤销")
@@ -490,6 +537,7 @@ class MineVpnService : VpnService() {
         override fun onReceive(context: Context, intent: Intent) {
             val idle = getSystemService(PowerManager::class.java).isDeviceIdleMode
             post {
+                trimLog()
                 val server = commandServer ?: return@post
                 // 深度休眠时关闭空闲连接并暂停内核定时器，唤醒后恢复。
                 if (idle) server.pause() else server.wake()
@@ -588,7 +636,7 @@ class MineVpnService : VpnService() {
     }
 
     fun sendCoreNotification(n: Notification) {
-        Log.i(TAG, "core notification: ${n.title} ${n.body}")
+        Log.i(TAG, "core notification: " + LogRedactor.redact("${n.title} ${n.body}", Store.load(this).nodes))
     }
 
     /**
@@ -627,6 +675,9 @@ class MineVpnService : VpnService() {
     companion object {
         private const val TAG = "MineVpnService"
         private const val LOG_MAX_BYTES = 4L * 1024 * 1024
+        private const val LOG_CHECK_MS = 5 * 60_000L
+
+        private const val NO_TARGET = "还没有选择要代理的应用，请先在「分应用代理」里勾选"
 
         /** Libbox.setup 每个进程只能调用一次。 */
         @Volatile private var libboxReady = false

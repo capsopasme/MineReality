@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
  * - 只匹配白名单应用的 UID；其他应用、root、系统进程的数据包只多走几条 uid 比较规则。
  * - 本应用自身不拦：内核到节点的连接经 protect() 走物理网卡。
  * - 「局域网不走代理」打开时放行私有地址（这部分路由本来就不走 tun），但 DNS（53/853）除外。
- * - 用 iptables-restore 整表提交，规则替换是原子的。
+ * - 用 iptables-restore 整表提交，规则和 OUTPUT 跳转在同一次提交里替换，中间没有不受保护的瞬间。
  *
  * 所有方法都会阻塞（启动 su），不要在主线程调用（[isActive]/[isConfirmed]/[sdkSandboxUid] 除外）。
  */
@@ -87,17 +87,8 @@ object KillSwitch {
      */
     fun apply(context: Context, uids: Set<Int>?, ownUid: Int, bypassLan: Boolean): Result {
         val script = buildString {
-            appendLine("iptables-restore -w --noflush <<'MR_EOF4' || exit $CODE_PARTIAL")
-            append(table(uids, ownUid, if (bypassLan) LAN4 else emptyList()))
-            appendLine("MR_EOF4")
-            appendLine("ip6tables-restore -w --noflush <<'MR_EOF6' || exit $CODE_PARTIAL")
-            append(table(uids, ownUid, if (bypassLan) LAN6 else emptyList()))
-            appendLine("MR_EOF6")
-            // 跳转放在 OUTPUT 最前面且只有一条：先删光旧的再插入
-            appendLine("for T in iptables ip6tables; do")
-            appendLine("  while \$T -w -D OUTPUT -j $CHAIN 2>/dev/null; do :; done")
-            appendLine("  \$T -w -I OUTPUT 1 -j $CHAIN || exit $CODE_JUMP")
-            appendLine("done")
+            append(restore("iptables", table(uids, ownUid, if (bypassLan) LAN4 else emptyList())))
+            append(restore("ip6tables", table(uids, ownUid, if (bypassLan) LAN6 else emptyList())))
             appendLine("exit 0")
         }
         val gen = generation.incrementAndGet()
@@ -108,7 +99,7 @@ object KillSwitch {
             when (code) {
                 // 脚本跑了一半（例如 IPv4 成功、IPv6 失败）：立即回滚，不留半成品规则。脚本很快，不会久等。
                 // 回滚确认成功才清标记；回滚也失败时标记保留，断开时还会再试。
-                CODE_PARTIAL, CODE_JUMP -> {
+                CODE_PARTIAL -> {
                     writeMarker(context)
                     if (su(REMOVE_SCRIPT).first == 0) marker(context).delete()
                 }
@@ -124,7 +115,7 @@ object KillSwitch {
                 // 没有 root、被拒绝等：su 没有执行脚本，内核里原来有什么就还是什么，标记保持原样
                 else -> {}
             }
-            return Result(false, if (code == CODE_PARTIAL || code == CODE_JUMP) "写入 iptables 规则失败" else rootError(code, out))
+            return Result(false, if (code == CODE_PARTIAL) "写入 iptables 规则失败" else rootError(code, out))
         }
         writeMarker(context)
         writeMarker(context, CONFIRMED)
@@ -168,7 +159,25 @@ object KillSwitch {
 
     // ---------------------------------------------------------------- 内部
 
-    private fun table(uids: Set<Int>?, ownUid: Int, lan: List<String>) = buildString {
+    /**
+     * 一个协议族的写入脚本：[rules] 之后接上 OUTPUT 跳转，一次提交。
+     * 已有几条旧跳转就先删几条再插到最前面，都在同一个事务里：以前是先删再插两条命令，
+     * 中间有几毫秒没有挂上。-D 必须与实际条数相符，多一条整个事务都会失败，所以先数。
+     */
+    internal fun restore(tool: String, rules: String) = buildString {
+        appendLine("n=\$($tool -w -S OUTPUT 2>/dev/null | grep -c -- '-j $CHAIN\$')")
+        appendLine("{")
+        appendLine("cat <<'MR_EOF'")
+        append(rules)
+        appendLine("MR_EOF")
+        appendLine("while [ \"\${n:-0}\" -gt 0 ]; do echo '-D OUTPUT -j $CHAIN'; n=\$((n-1)); done")
+        appendLine("echo '-I OUTPUT 1 -j $CHAIN'")
+        appendLine("echo COMMIT")
+        appendLine("} | $tool-restore -w --noflush || exit $CODE_PARTIAL")
+    }
+
+    /** 自定义链的全部规则，不含结尾的 COMMIT（见 [restore]）。 */
+    internal fun table(uids: Set<Int>?, ownUid: Int, lan: List<String>) = buildString {
         appendLine("*filter")
         // --noflush 下声明已存在的自定义链会先清空它，整张表在 COMMIT 时一次替换
         appendLine(":$CHAIN - [0:0]")
@@ -203,7 +212,6 @@ object KillSwitch {
         }
         for (dst in lan) appendLine("-A $BLOCK -d $dst -j RETURN")
         appendLine("-A $BLOCK -j REJECT")
-        appendLine("COMMIT")
     }
 
     private val REMOVE_SCRIPT = """
@@ -282,7 +290,6 @@ object KillSwitch {
 
     private const val CODE_NO_SU = -1
     private const val CODE_TIMEOUT = -2
-    /** 脚本自己的退出码：iptables-restore 失败 / 插入 OUTPUT 跳转失败。 */
+    /** 脚本自己的退出码：iptables-restore 失败。 */
     private const val CODE_PARTIAL = 3
-    private const val CODE_JUMP = 4
 }
