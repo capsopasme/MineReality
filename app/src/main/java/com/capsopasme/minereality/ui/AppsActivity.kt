@@ -73,6 +73,7 @@ class AppsActivity : ComponentActivity() {
     private var globalProxy by mutableStateOf(false)
     private var initial: Set<String> = emptySet()
     private var initialGlobal = false
+    private var chinaDirect = false
     private var apps by mutableStateOf<List<AppEntry>?>(null)
     private lateinit var client: VpnClient
 
@@ -86,6 +87,7 @@ class AppsActivity : ComponentActivity() {
         val settings = Store.load(this).settings
         initial = settings.allowedApps
         initialGlobal = settings.globalProxy
+        chinaDirect = settings.chinaDirect
         selected.addAll(initial)
         globalProxy = initialGlobal
         client = VpnClient(applicationContext) { }
@@ -184,7 +186,11 @@ class AppsActivity : ComponentActivity() {
                 TextAction("清空", enabled = selected.isNotEmpty() && !globalProxy) { confirmClear = true }
             },
         ) {
-            SwitchRow("代理全部应用", "银行、支付、政务应用也会从境外访问，可能触发风控", globalProxy) { on ->
+            SwitchRow(
+                "代理全部应用",
+                if (chinaDirect) "国内 IP 直连，其余都从节点访问" else "国内应用会被拦截，连不上网",
+                globalProxy,
+            ) { on ->
                 if (on) confirmGlobal = true else globalProxy = false
             }
             if (globalProxy) {
@@ -272,8 +278,11 @@ class AppsActivity : ComponentActivity() {
                 },
             ) {
                 Text(
-                    "手机上所有应用都会从节点的境外 IP 访问网络，包括银行、支付和政务应用，可能触发异地登录或账户风控。" +
-                        "已勾选的应用会保留，关闭后恢复。",
+                    if (chinaDirect) {
+                        "手机上所有应用都走代理：国内 IP 直连，其余从节点的境外 IP 访问。银行、支付等应用用到境外线路时，可能触发风控。"
+                    } else {
+                        "「国内网站」现在设为拦截：微信、支付宝、银行等国内应用会连不上网。需要的话，先到「设置」里改成直连。"
+                    } + "已勾选的应用会保留，关闭后恢复。",
                     style = Type.body,
                     color = p.text2,
                 )
@@ -290,8 +299,9 @@ class AppsActivity : ComponentActivity() {
             ) {
                 Text(
                     "只有勾选的应用走代理，其余应用完全不经过 VPN，由系统内核直接分流。\n\n" +
+                        "· 已选应用打不开国内网站是正常的：默认拦截，防止流量经节点绕回国内，可在设置里改成直连\n" +
                         "· 双开应用不受影响，需要的话在双开空间里单独处理\n" +
-                        "· 系统下载管理器需单独勾选（与媒体存储共用 UID，会一起走代理）\n" +
+                        "· 系统下载管理器需单独勾选（与媒体存储共用 UID，会一起走代理；勾选后国内的下载也会被拦截）\n" +
                         "· 需要 Google 推送请勾选 Google Play 服务\n" +
                         "· 系统共享 UID 的组件不可选择",
                     style = Type.caption,

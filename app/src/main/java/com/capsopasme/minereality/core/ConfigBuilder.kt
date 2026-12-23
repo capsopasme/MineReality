@@ -14,7 +14,7 @@ import org.json.JSONObject
  *   sniff 要等每个连接的首包（最多 300 毫秒），服务器先说话的协议（SSH、IMAP）每次都会等满；
  *   得到的域名也只用于本地规则匹配，不会传给节点。
  * - 不开 find_process：分应用由系统内核完成。
- * - 无 urltest / clash_api / ntp / 规则集。
+ * - 无 urltest / clash_api / ntp。唯一的规则集是国内 IP 列表（见 [route]）。
  */
 object ConfigBuilder {
 
@@ -40,6 +40,7 @@ object ConfigBuilder {
     private val LAN_DOMAINS = listOf("lan", "home.arpa", "miwifi.com", "tplogin.cn")
 
     private const val REMOTE_DNS = "1.1.1.1"
+    private const val CHINA_IP = "china-ip"
 
     // 不能包含回环地址：VpnService.Builder.excludeRoute 遇到回环直接抛 "Bad address"（回环本来也不走 TUN）。
     // 不含 100.64.0.0/10：运营商级 NAT 地址段不是局域网，排除它只会让发往运营商内网的流量绕过代理。
@@ -51,21 +52,25 @@ object ConfigBuilder {
 
     /**
      * @param logFile 内核日志文件。默认只记 warn（极少写入），打开详细日志时记 debug。
+     * @param chinaIpFile 国内 IP 列表（sing-box 二进制规则集）的绝对路径。
      */
-    fun build(node: Node, settings: Settings, logFile: String): String {
+    fun build(node: Node, settings: Settings, logFile: String, chinaIpFile: String): String {
         val log = JSONObject()
             .put("level", if (settings.debugLog) "debug" else "warn")
             .put("timestamp", true)
             .put("output", logFile)
+        val outbounds = JSONArray().put(vless(node, settings))
+        // 只有用户选了直连才存在这个出口；默认情况下配置里没有任何能绕开节点的路
+        if (settings.chinaDirect) outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
         val root = JSONObject()
             .put("log", log)
             .put("dns", dns(settings))
             .put("inbounds", JSONArray().put(tun(settings)))
-            .put("outbounds", JSONArray().put(vless(node, settings)))
-            .put("route", route(settings))
+            .put("outbounds", outbounds)
+            .put("route", route(settings, chinaIpFile))
         // 不开 experimental.cache_file：开了 store_dns 后 DNS 缓存完全改走 bbolt 数据库（不再用内存 LRU），
         // 每条新响应一次写事务并 fsync 闪存，还会把全部查询过的域名明文落盘。
-        // 本应用没有 selector / FakeIP / 规则集，用不到缓存文件；乐观缓存在纯内存下同样生效。
+        // 本应用没有 selector / FakeIP / 远程规则集，用不到缓存文件；乐观缓存在纯内存下同样生效。
         return root.toString()
     }
 
@@ -147,7 +152,14 @@ object ConfigBuilder {
             }
     }
 
-    private fun route(settings: Settings): JSONObject {
+    /**
+     * 国内 IP 不经节点（防回国流量）：从国内连到节点、节点再连回国内，两段流量在边境上能互相对应，
+     * 会增加节点被识别的风险。
+     *
+     * 只看目标 IP，不做 sniff：本应用用真实 IP 模式，每个连接本来就带着目标地址，
+     * ECH、QUIC 分片、自定义协议都不影响判断。每个新连接只多一次内存里的二分查找。
+     */
+    private fun route(settings: Settings, chinaIpFile: String): JSONObject {
         val rules = JSONArray()
             .put(JSONObject().put("port", 53).put("action", "hijack-dns"))
             .put(JSONObject().put("ip_cidr", JSONArray(NEVER_PROXY)).put("action", "reject"))
@@ -157,7 +169,17 @@ object ConfigBuilder {
         if (settings.blockQuic) {
             rules.put(JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
         }
+        // 放在 DNS 劫持之后：应用写死 223.5.5.5 之类的国内 DNS 时照样劫持、照常解析，而不是被拦掉
+        rules.put(
+            JSONObject().put("rule_set", CHINA_IP).apply {
+                if (settings.chinaDirect) put("action", "route").put("outbound", "direct") else put("action", "reject")
+            },
+        )
         return JSONObject()
+            .put(
+                "rule_set",
+                JSONArray().put(JSONObject().put("type", "local").put("tag", CHINA_IP).put("format", "binary").put("path", chinaIpFile)),
+            )
             .put("rules", rules)
             .put("final", "proxy")
             .put("auto_detect_interface", true)

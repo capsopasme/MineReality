@@ -19,6 +19,11 @@ data class Settings(
     val ipv6: Boolean = false,
     /** 屏蔽 UDP 443，迫使应用从 QUIC 回落到 TCP。 */
     val blockQuic: Boolean = true,
+    /**
+     * 白名单应用访问国内 IP 时：false = 拒绝（默认），true = 不经节点、用真实 IP 直连。
+     * 两种都不会让流量经节点绕回国内。没有"照旧走节点"这一档：那正是要避免的。
+     */
+    val chinaDirect: Boolean = false,
     /** 局域网与私有地址在内核路由层排除。 */
     val bypassLan: Boolean = true,
     /** 详细日志（debug 级别），仅排查问题时打开。 */
@@ -43,6 +48,7 @@ data class Settings(
         .put("globalProxy", globalProxy)
         .put("ipv6", ipv6)
         .put("blockQuic", blockQuic)
+        .put("chinaDirect", chinaDirect)
         .put("bypassLan", bypassLan)
         .put("debugLog", debugLog)
         .put("keepAliveMinutes", keepAliveMinutes)
@@ -57,6 +63,7 @@ data class Settings(
                 globalProxy = o.optBoolean("globalProxy", false),
                 ipv6 = o.optBoolean("ipv6", false),
                 blockQuic = o.optBoolean("blockQuic", true),
+                chinaDirect = o.optBoolean("chinaDirect", false),
                 bypassLan = o.optBoolean("bypassLan", true),
                 debugLog = o.optBoolean("debugLog", false),
                 keepAliveMinutes = o.optInt("keepAliveMinutes", 5).coerceIn(0, 60), // 0 = 关闭

@@ -21,6 +21,8 @@ if [ "${#files[@]}" -eq 0 ]; then
   exit 1
 fi
 
+bash "$ROOT/scripts/check-geoip.sh"
+
 failed=0
 for f in "${files[@]}"; do
   out="$("$CLI" check -c "$f" 2>&1)" && status=0 || status=$?

@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.capsopasme.minereality.BuildConfig
 import com.capsopasme.minereality.data.Profile
+import com.capsopasme.minereality.data.Settings
 import com.capsopasme.minereality.data.Store
 import com.capsopasme.minereality.vpn.KillSwitch
 import com.capsopasme.minereality.vpn.PrivateDns
@@ -409,8 +410,8 @@ private fun MainScreen(
                     Text(error, style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 state == VpnState.STARTED && profile.settings.killSwitch && !killSwitchConfirmed ->
                     Text("断网保护未生效：检查 KernelSU 是否授予 root", style = Type.caption, color = p.danger, textAlign = TextAlign.Center, maxLines = 2)
-                state == VpnState.STARTED && privateDnsWarning(privateDns, profile.settings.killSwitch) != null ->
-                    TextAction(privateDnsWarning(privateDns, profile.settings.killSwitch).orEmpty(), color = p.danger, style = Type.caption, onClick = onOpenSettings)
+                state == VpnState.STARTED && privateDnsWarning(privateDns, profile.settings) != null ->
+                    TextAction(privateDnsWarning(privateDns, profile.settings).orEmpty(), color = p.danger, style = Type.caption, onClick = onOpenSettings)
             }
         }
 
@@ -433,9 +434,11 @@ private fun MainScreen(
 }
 
 /** 会让域名查询绕开本应用的私人 DNS 设置；点进设置页可一键关闭。 */
-private fun privateDnsWarning(mode: PrivateDns.Mode, killSwitch: Boolean): String? = when {
+private fun privateDnsWarning(mode: PrivateDns.Mode, settings: Settings): String? = when {
+    // 填的是国内服务器时会被「国内网站：拦截」挡住，白名单应用一个域名都解析不了
+    mode is PrivateDns.Mode.Strict && !settings.chinaDirect -> "私人 DNS 为严格模式，可能打不开网站 ›"
     mode is PrivateDns.Mode.Strict -> "私人 DNS 未关闭，域名查询不经过本应用 ›"
-    mode is PrivateDns.Mode.Auto && killSwitch -> "私人 DNS 未关闭，断网保护不完整 ›"
+    mode is PrivateDns.Mode.Auto && settings.killSwitch -> "私人 DNS 未关闭，断网保护不完整 ›"
     else -> null
 }
 
