@@ -235,7 +235,7 @@ class SettingsActivity : ComponentActivity() {
                 Hairline()
                 SwitchRow(
                     "局域网不走代理",
-                    "投屏、局域网传输不受影响",
+                    if (settings.bypassLan) "投屏、局域网传输不受影响" else "走代理的应用连不上局域网设备；内网地址也不会发到节点",
                     settings.bypassLan,
                 ) { v -> update { it.copy(bypassLan = v) } }
                 Hairline()
@@ -247,7 +247,7 @@ class SettingsActivity : ComponentActivity() {
                 Hairline(inset = 0.dp)
                 PrivateDnsNote()
 
-                SectionLabel("国内网站")
+                SectionLabel("国内 IP")
                 Segmented(listOf(false, true), settings.chinaDirect, { if (it) "直连" else "拦截" }) { direct ->
                     update { it.copy(chinaDirect = direct) }
                 }
@@ -258,6 +258,7 @@ class SettingsActivity : ComponentActivity() {
                         "走代理的应用访问国内 IP 时直接拒绝，流量不会经节点绕回国内。要看国内网站，请用没有勾选的浏览器。"
                     },
                 )
+                Note("只看目标 IP，不看域名：不少国内网站在境外也有服务器，经节点解析会得到境外 IP，这部分照常走节点，所以有的能打开、有的显示不全。")
 
                 SectionLabel("断网保护")
                 Hairline(inset = 0.dp)
@@ -358,7 +359,7 @@ class SettingsActivity : ComponentActivity() {
             is PrivateDns.Mode.Strict ->
                 "私人 DNS 为严格模式（${mode.server}）：白名单应用的域名查询直接发给它，不经过本应用的远端 DNS；" +
                     "VPN 意外断开时，断网保护也拦不住这部分查询" +
-                    if (settings.chinaDirect) "" else "。如果它是国内的服务器，会被下面的「国内网站：拦截」挡住，白名单应用将打不开任何网站"
+                    if (settings.chinaDirect) "" else "。如果它是国内的服务器，会被下面的「国内 IP：拦截」挡住，白名单应用将打不开任何网站"
             PrivateDns.Mode.Auto -> {
                 if (!settings.killSwitch) return
                 "私人 DNS 为「自动」：VPN 意外断开后，系统代发的加密查询断网保护拦不住，白名单应用的域名会发给当前网络的解析器"

@@ -124,6 +124,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        setRecentsScreenshotEnabled(false) // 节点名和报错里可能有节点地址：不进最近任务的缩略图，主动截屏不受影响
         client = VpnClient(applicationContext) { s ->
             serviceSnapshot = s
             snapshot = s
@@ -435,7 +436,7 @@ private fun MainScreen(
 
 /** 会让域名查询绕开本应用的私人 DNS 设置；点进设置页可一键关闭。 */
 private fun privateDnsWarning(mode: PrivateDns.Mode, settings: Settings): String? = when {
-    // 填的是国内服务器时会被「国内网站：拦截」挡住，白名单应用一个域名都解析不了
+    // 填的是国内服务器时会被「国内 IP：拦截」挡住，白名单应用一个域名都解析不了
     mode is PrivateDns.Mode.Strict && !settings.chinaDirect -> "私人 DNS 为严格模式，可能打不开网站 ›"
     mode is PrivateDns.Mode.Strict -> "私人 DNS 未关闭，域名查询不经过本应用 ›"
     mode is PrivateDns.Mode.Auto && settings.killSwitch -> "私人 DNS 未关闭，断网保护不完整 ›"

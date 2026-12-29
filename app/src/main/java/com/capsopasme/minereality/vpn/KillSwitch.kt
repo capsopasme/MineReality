@@ -3,6 +3,7 @@ package com.capsopasme.minereality.vpn
 import android.content.Context
 import android.provider.Settings
 import android.util.Log
+import com.capsopasme.minereality.core.ConfigBuilder
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -57,6 +58,9 @@ object KillSwitch {
      */
     private const val APP_UID_RANGE = "10000-29999"
 
+    /** 主用户以外的全部 UID：双开空间（user 999）、工作资料、手机分身等，每个用户占 [PER_USER_RANGE] 个。 */
+    private const val OTHER_USERS_UID_RANGE = "100000-2147483647"
+
     class Result(val ok: Boolean, val message: String? = null)
 
     /**
@@ -87,8 +91,8 @@ object KillSwitch {
      */
     fun apply(context: Context, uids: Set<Int>?, ownUid: Int, bypassLan: Boolean): Result {
         val script = buildString {
-            append(restore("iptables", table(uids, ownUid, if (bypassLan) LAN4 else emptyList())))
-            append(restore("ip6tables", table(uids, ownUid, if (bypassLan) LAN6 else emptyList())))
+            append(restore("iptables", table(uids, ownUid, if (bypassLan) LAN4 else emptyList(), ConfigBuilder.TUN_NET4)))
+            append(restore("ip6tables", table(uids, ownUid, if (bypassLan) LAN6 else emptyList(), ConfigBuilder.TUN_NET6)))
             appendLine("exit 0")
         }
         val gen = generation.incrementAndGet()
@@ -176,8 +180,11 @@ object KillSwitch {
         appendLine("} | $tool-restore -w --noflush || exit $CODE_PARTIAL")
     }
 
-    /** 自定义链的全部规则，不含结尾的 COMMIT（见 [restore]）。 */
-    internal fun table(uids: Set<Int>?, ownUid: Int, lan: List<String>) = buildString {
+    /**
+     * 自定义链的全部规则，不含结尾的 COMMIT（见 [restore]）。
+     * @param tunNet 本应用 TUN 的网段（与 [lan] 同一协议族）。
+     */
+    internal fun table(uids: Set<Int>?, ownUid: Int, lan: List<String>, tunNet: String) = buildString {
         appendLine("*filter")
         // --noflush 下声明已存在的自定义链会先清空它，整张表在 COMMIT 时一次替换
         appendLine(":$CHAIN - [0:0]")
@@ -192,6 +199,10 @@ object KillSwitch {
             appendLine("-A $ISOLATE -m owner --uid-owner $ownUid -j RETURN")
             appendLine("-A $ISOLATE -m owner --uid-owner $AID_DNS -j RETURN")
             for (uid in uids.sorted()) appendLine("-A $ISOLATE -m owner --uid-owner $uid -j RETURN")
+            // 双开空间等其他用户可以有自己的 VPN（tun1），而 iptables 是全机共用的：不能把它们一起拦掉。
+            // 靠源地址区分是谁的 tun：从本应用的 tun 发出时源地址就是它的地址，那种仍然拦截。
+            // 不按网卡名区分：重建 TUN 时系统会在 tun0 / tun1 之间切换。
+            appendLine("-A $ISOLATE ! -s $tunNet -m owner --uid-owner $OTHER_USERS_UID_RANGE -j RETURN")
             appendLine("-A $ISOLATE -j REJECT")
         }
         appendLine("-A $CHAIN -m owner --uid-owner $ownUid -j RETURN")

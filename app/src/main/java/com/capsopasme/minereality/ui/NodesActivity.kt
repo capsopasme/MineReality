@@ -100,18 +100,22 @@ class NodesActivity : ComponentActivity() {
         if (!running || profile.selected == null) runCatching { BoxFiles.logFile(this).delete() }
     }
 
-    /** @return 给对话框显示的错误文本；null 表示全部成功。 */
-    private fun importLinks(text: String): String? {
-        val (nodes, errors) = VlessLink.parseAll(text)
-        if (nodes.isNotEmpty()) {
+    /**
+     * @param onNotice 已导入、但有需要用户知道的事。
+     * @return 给对话框显示的错误文本；null 表示全部成功。
+     */
+    private fun importLinks(text: String, onNotice: (String) -> Unit): String? {
+        val r = VlessLink.parseAll(text)
+        if (r.nodes.isNotEmpty()) {
             profile = Store.update(this) { p ->
-                p.copy(nodes = p.nodes + nodes, selectedId = p.selectedId ?: nodes.first().id)
+                p.copy(nodes = p.nodes + r.nodes, selectedId = p.selectedId ?: r.nodes.first().id)
             } ?: return "保存失败，节点没有导入，请重试"
         }
+        if (r.notices.isNotEmpty()) onNotice(r.notices.joinToString("\n"))
         return when {
-            errors.isEmpty() -> null
-            nodes.isEmpty() -> errors.joinToString("\n")
-            else -> "已导入 ${nodes.size} 个，${errors.size} 个失败：\n" + errors.joinToString("\n")
+            r.errors.isEmpty() -> null
+            r.nodes.isEmpty() -> r.errors.joinToString("\n")
+            else -> "已导入 ${r.nodes.size} 个，其余失败：\n" + r.errors.joinToString("\n")
         }
     }
 
@@ -119,18 +123,19 @@ class NodesActivity : ComponentActivity() {
         Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
     }
 
-    private fun clipboardLinks(): String =
+    private fun clipboardText(): String =
         getSystemService(ClipboardManager::class.java).primaryClip
             ?.takeIf { it.itemCount > 0 }
             ?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-            .takeIf { it.contains("vless://", ignoreCase = true) }
-            .orEmpty()
+
+    private fun hasLink(text: String) = text.contains("vless://", ignoreCase = true)
 
     @Composable
     private fun NodesScreen() {
         val p = LocalPalette.current
         var showImport by remember { mutableStateOf(profile.nodes.isEmpty()) }
         var pendingDelete by remember { mutableStateOf<Node?>(null) }
+        var notice by remember { mutableStateOf<String?>(null) }
 
         Page(
             title = "节点",
@@ -175,7 +180,19 @@ class NodesActivity : ComponentActivity() {
         }
 
         if (showImport) {
-            ImportDialog(onDismiss = { showImport = false })
+            ImportDialog(onDismiss = { showImport = false }, onNotice = { notice = it })
+        }
+
+        notice?.let { text ->
+            FlatDialog(
+                title = "已导入，请留意",
+                onDismiss = { notice = null },
+                confirm = "知道了",
+                onConfirm = { notice = null },
+                dismiss = null,
+            ) {
+                Text(text, style = Type.caption, color = p.text2)
+            }
         }
 
         pendingDelete?.let { node ->
@@ -239,10 +256,10 @@ class NodesActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun ImportDialog(onDismiss: () -> Unit) {
+    private fun ImportDialog(onDismiss: () -> Unit, onNotice: (String) -> Unit) {
         val p = LocalPalette.current
         // 打开时如果剪贴板里就是 vless 链接，直接填好
-        var text by remember { mutableStateOf(clipboardLinks()) }
+        var text by remember { mutableStateOf(clipboardText().takeIf(::hasLink).orEmpty()) }
         var message by remember { mutableStateOf<String?>(null) }
         FlatDialog(
             title = "导入节点",
@@ -250,13 +267,19 @@ class NodesActivity : ComponentActivity() {
             confirm = "导入",
             confirmEnabled = text.isNotBlank(),
             onConfirm = {
-                val result = importLinks(text)
+                val result = importLinks(text, onNotice)
                 if (result == null) onDismiss() else message = result
             },
             extra = {
+                // 主动点粘贴时总要有反应：不是链接也照样填进去，并说明原因
                 TextAction("粘贴") {
-                    text = clipboardLinks().ifEmpty { text }
-                    message = null
+                    val clip = clipboardText()
+                    if (clip.isNotBlank()) text = clip
+                    message = when {
+                        clip.isBlank() -> "剪贴板里没有文字"
+                        !hasLink(clip) -> "剪贴板里没有 vless:// 链接，不支持订阅地址"
+                        else -> null
+                    }
                 }
             },
         ) {

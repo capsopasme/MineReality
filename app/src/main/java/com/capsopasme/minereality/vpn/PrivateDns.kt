@@ -20,23 +20,40 @@ object PrivateDns {
     fun mode(context: Context): Mode {
         val cm = context.getSystemService(ConnectivityManager::class.java)
         @Suppress("DEPRECATION")
-        val networks = cm.allNetworks
-        networks.firstNotNullOfOrNull { cm.getLinkProperties(it)?.privateDnsServerName }?.let { return Mode.Strict(it) }
+        val networks by lazy { cm.allNetworks }
+        return decide(
+            setting = runCatching { Settings.Global.getString(context.contentResolver, KEY) },
+            specifier = { runCatching { Settings.Global.getString(context.contentResolver, KEY_SPECIFIER) }.getOrNull() },
+            linkServer = { networks.firstNotNullOfOrNull { cm.getLinkProperties(it)?.privateDnsServerName } },
+            linkActive = {
+                networks.any { n ->
+                    cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
+                        cm.getLinkProperties(n)?.isPrivateDnsActive == true
+                }
+            },
+        )
+    }
 
-        val setting = runCatching { Settings.Global.getString(context.contentResolver, KEY) }
+    /**
+     * 以系统设置为准：没有网络时网络属性里什么都没有，刚改完设置时网络属性还是旧的。
+     * 设置项读不到（系统限制）或值不认识时，才退回看网络上正在生效的状态。
+     */
+    internal fun decide(
+        setting: Result<String?>,
+        specifier: () -> String?,
+        linkServer: () -> String?,
+        linkActive: () -> Boolean,
+    ): Mode {
         if (setting.isSuccess) {
             when (setting.getOrNull()) {
                 "off" -> return Mode.Off
+                "hostname" -> return Mode.Strict(specifier()?.ifBlank { null } ?: linkServer() ?: "未知服务器")
                 // 未设置（null）即系统默认的「自动」
                 null, "opportunistic" -> return Mode.Auto
             }
         }
-        // 设置项读不到时（系统限制），退回看底层网络上私人 DNS 是否正在生效
-        val active = networks.any { n ->
-            cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
-                cm.getLinkProperties(n)?.isPrivateDnsActive == true
-        }
-        return if (active) Mode.Auto else Mode.Off
+        linkServer()?.let { return Mode.Strict(it) }
+        return if (linkActive()) Mode.Auto else Mode.Off
     }
 
     /** 用 root 改成「关闭」，与在系统设置里改是同一个开关。会阻塞（启动 su），不要在主线程调用。 */
@@ -46,4 +63,5 @@ object PrivateDns {
     }
 
     private const val KEY = "private_dns_mode"
+    private const val KEY_SPECIFIER = "private_dns_specifier"
 }

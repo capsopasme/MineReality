@@ -188,7 +188,7 @@ class AppsActivity : ComponentActivity() {
         ) {
             SwitchRow(
                 "代理全部应用",
-                if (chinaDirect) "国内 IP 直连，其余都从节点访问" else "国内应用会被拦截，连不上网",
+                if (chinaDirect) "国内 IP 直连，其余都从节点访问" else "国内 IP 会被拦截，国内应用大多连不上网",
                 globalProxy,
             ) { on ->
                 if (on) confirmGlobal = true else globalProxy = false
@@ -280,7 +280,7 @@ class AppsActivity : ComponentActivity() {
                 val effect = if (chinaDirect) {
                     "手机上所有应用都走代理：国内 IP 直连，其余从节点的境外 IP 访问。银行、支付等应用用到境外线路时，可能触发风控。"
                 } else {
-                    "「国内网站」现在设为拦截：微信、支付宝、银行等国内应用会连不上网。需要的话，先到「设置」里改成直连。"
+                    "「国内 IP」现在设为拦截：微信、支付宝、银行等国内应用大多会连不上网。需要的话，先到「设置」里改成直连。"
                 }
                 Text(
                     "$effect\n\n已勾选的应用会保留，关闭后恢复。",
@@ -300,7 +300,7 @@ class AppsActivity : ComponentActivity() {
             ) {
                 Text(
                     "只有勾选的应用走代理，其余应用完全不经过 VPN，由系统内核直接分流。\n\n" +
-                        "· 已选应用打不开国内网站是正常的：默认拦截，防止流量经节点绕回国内，可在设置里改成直连\n" +
+                        "· 已选应用里的国内网站打不开或显示不全是正常的：默认拦截国内 IP，防止流量经节点绕回国内，可在设置里改成直连\n" +
                         "· 双开应用不受影响，需要的话在双开空间里单独处理\n" +
                         "· 系统下载管理器需单独勾选（与媒体存储共用 UID，会一起走代理；勾选后国内的下载也会被拦截）\n" +
                         "· 需要 Google 推送请勾选 Google Play 服务\n" +

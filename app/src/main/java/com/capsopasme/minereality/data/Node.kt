@@ -41,11 +41,13 @@ data class Node(
         const val DEFAULT_FINGERPRINT = "chrome"
 
         /**
-         * 只用主流桌面浏览器的指纹。sing-box 支持的其余选项都更显眼：
+         * 只用主流桌面浏览器的新版指纹。sing-box 支持的其余选项都更显眼，或者根本连不上：
+         * `edge` 在内核里还是 2020 年的 Edge 85，握手里没有后量子密钥交换（X25519MLKEM768），
+         * 新版 Xray 服务端会把它当成陌生访客转给伪装网站；
          * `randomized` 每次生成一个不属于任何真实浏览器的独特指纹，`random` 每次启动换一个，
          * `360` / `qq` / `android`（OkHttp）/ `ios` 在境外流量里罕见；`chrome_*` 变体内核里本来就等同 chrome。
          */
-        val FINGERPRINTS = setOf("chrome", "firefox", "safari", "edge")
+        val FINGERPRINTS = setOf("chrome", "firefox", "safari")
 
         /** 不在 [FINGERPRINTS] 里的一律回落到 chrome（包括旧版本导入时保存的值）。 */
         fun normalizeFingerprint(fp: String?): String =

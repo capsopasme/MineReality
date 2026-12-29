@@ -81,6 +81,14 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v5
 
+      # 单元测试会把各种设置组合下的配置写出来，再交给同版本的内核校验：
+      # 以后升级内核时，上游改了写法会在这里直接失败，而不是装到手机上才连不上。
+      # 放在解码签名之前：没有签名密钥的 PR（例如来自 fork）也能跑完测试
+      - name: Test
+        run: |
+          ./gradlew --no-daemon testReleaseUnitTest
+          bash scripts/check-config.sh
+
       - name: Decode keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -92,13 +100,6 @@ jobs:
             echo "::error::未设置 KEYSTORE_BASE64，无法打包 release（不再退回 debug 签名）"
             exit 1
           fi
-
-      # 单元测试会把各种设置组合下的配置写出来，再交给同版本的内核校验：
-      # 以后升级内核时，上游改了写法会在这里直接失败，而不是装到手机上才连不上
-      - name: Test
-        run: |
-          ./gradlew --no-daemon testReleaseUnitTest
-          bash scripts/check-config.sh
 
       - name: Assemble release
         env:

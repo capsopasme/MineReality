@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.net.InetAddress
 
 class ConfigBuilderTest {
     private val ipNode = Node(
@@ -84,13 +85,43 @@ class ConfigBuilderTest {
         assertEquals("remote", c.getJSONObject("route").getString("default_domain_resolver"))
     }
 
+    /** 非公网地址无论怎么设置都不能到达节点：那会变成访问节点机器自己的内网（元数据、Docker、同机房主机）。 */
     @Test
-    fun metadataAndLinkLocalAreAlwaysRejected() {
-        for (lan in listOf(true, false)) {
-            val rule = build(s = Settings(bypassLan = lan)).getJSONObject("route").getJSONArray("rules").objects().first { it.has("ip_cidr") }
-            assertEquals("reject", rule.getString("action"))
-            assertTrue(rule.getJSONArray("ip_cidr").strings().containsAll(listOf("169.254.0.0/16", "100.100.100.200/32", "224.0.0.0/4")))
+    fun nonPublicAddressesNeverReachTheNode() {
+        val inside = listOf(
+            "169.254.169.254", "100.100.100.200", "fd00:ec2::254", // 云元数据
+            "10.0.0.1", "172.17.0.1", "192.168.1.1", "fc00::1", "fd12::1",
+            "100.64.0.1", "100.100.2.136", "100.127.255.255",
+            "224.0.0.251", "240.0.0.1", "255.255.255.255", "fe80::1", "ff02::fb",
+        )
+        val outside = listOf("8.8.8.8", "100.63.255.255", "100.128.0.1", "172.15.0.1", "172.32.0.1", "192.167.0.1", "223.255.255.255", "2606:4700::1111")
+        for (lan in listOf(true, false)) for (direct in listOf(true, false)) for (v6 in listOf(true, false)) {
+            val rules = build(s = Settings(bypassLan = lan, chinaDirect = direct, ipv6 = v6)).getJSONObject("route").getJSONArray("rules").objects()
+            val i = rules.indexOfFirst { it.has("ip_cidr") }
+            assertEquals("reject", rules[i].getString("action"))
+            // 只能排在 DNS 劫持之后：在它前面放行任何东西都会漏
+            assertEquals(1, i)
+            val cidrs = rules[i].getJSONArray("ip_cidr").strings()
+            for (ip in inside) assertTrue(ip, cidrs.any { contains(it, ip) })
+            for (ip in outside) assertFalse(ip, cidrs.any { contains(it, ip) })
         }
+    }
+
+    private fun contains(cidr: String, ip: String): Boolean {
+        val net = InetAddress.getByName(cidr.substringBefore('/')).address
+        val addr = InetAddress.getByName(ip).address
+        val bits = cidr.substringAfter('/').toInt()
+        return net.size == addr.size && (0 until bits).all { b -> (net[b / 8].toInt() xor addr[b / 8].toInt()) shr (7 - b % 8) and 1 == 0 }
+    }
+
+    /** edge 在内核里是 2020 年的旧指纹，新版 Xray 服务端不认：已保存的节点也要在生成配置时换掉。 */
+    @Test
+    fun edgeFingerprintFallsBackToChrome() {
+        fun fp(name: String) = build(ipNode.copy(fingerprint = name)).getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("tls").getJSONObject("utls").getString("fingerprint")
+        assertEquals("chrome", fp("edge"))
+        assertEquals("safari", fp("safari"))
+        assertEquals("firefox", fp("firefox"))
     }
 
     /** DNS 劫持必须排在拒绝规则前面：TUN 的 DNS 地址就在被拒绝的网段里。 */

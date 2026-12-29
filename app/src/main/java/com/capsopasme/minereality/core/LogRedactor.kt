@@ -3,7 +3,7 @@ package com.capsopasme.minereality.core
 import com.capsopasme.minereality.data.Node
 
 /**
- * 给要离开本应用的文本（复制的日志、logcat、遥控返回的错误）去掉能定位节点的信息。
+ * 给要离开本应用的文本（复制的日志、logcat、遥控返回的节点名与错误）去掉能定位节点的信息。
  *
  * 只按现存节点的字段替换是不够的：节点写的是域名时，内核日志里出现的是解析出来的真实 IP。
  * 所以公网 IP 一律换成编号，同一个地址编号相同，排查问题时仍能看出"是不是同一个目标"。
@@ -12,12 +12,16 @@ import com.capsopasme.minereality.data.Node
 object LogRedactor {
     private val UUID = Regex("""\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b""")
     private val IPV4 = Regex("""(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.]*\d)""")
-    /** 先宽松地找出候选，再由 [isIpv6] 排除 12:34:56 这样的时间。 */
-    private val IPV6 = Regex("""(?<![0-9A-Za-z:])[0-9a-fA-F:]{2,39}(?![0-9A-Za-z:])""")
+    /** 先宽松地找出候选，再由 [isIpv6] 排除 12:34:56 这样的时间。末尾带 IPv4 的写法（::ffff:192.168.1.1）不能只截前半段。 */
+    private val IPV6 = Regex("""(?<![0-9A-Za-z:])[0-9a-fA-F:]{2,39}(?![0-9A-Za-z:]|\.\d)""")
 
     fun redact(text: String, nodes: List<Node>): String {
         val secrets = nodes.flatMap { n ->
-            listOf(n.uuid to "<uuid>", n.publicKey to "<pbk>", n.server to "<server>", n.sni to "<sni>")
+            listOf(
+                n.uuid to "<uuid>", n.publicKey to "<pbk>", n.server to "<server>", n.sni to "<sni>",
+                // 太短的（如 01、ab）会误伤时间、端口等正常内容，本身也认不出是哪个节点
+                n.shortId.takeIf { it.length >= 8 }.orEmpty() to "<sid>",
+            )
         }.filter { it.first.isNotBlank() }.distinct().sortedByDescending { it.first.length }
         var out = text
         for ((value, mask) in secrets) out = out.replace(value, mask, ignoreCase = true)
@@ -54,7 +58,8 @@ object LogRedactor {
     private fun isPublicV6(s: String): Boolean {
         val head = s.substringBefore(':').padStart(4, '0').lowercase()
         return when {
-            s.startsWith("::") -> false // 未指定、回环
+            s == "::" || s == "::1" -> false // 未指定、回环
+            s.equals("::ffff:", ignoreCase = true) -> false // IPv4 映射地址的前缀，后面的 IPv4 已经换成编号
             head.startsWith("fc") || head.startsWith("fd") || head.startsWith("ff") -> false
             head.startsWith("fe") && head[2] in '8'..'b' -> false
             s.startsWith("2001:2::", ignoreCase = true) -> false // TUN

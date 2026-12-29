@@ -6,7 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KillSwitchTest {
-    private val table = KillSwitch.table(setOf(10123, 20123), 10200, listOf("192.168.0.0/16"))
+    private val table = KillSwitch.table(setOf(10123, 20123), 10200, listOf("192.168.0.0/16"), "198.18.0.0/30")
     private val lines = table.lines()
 
     /** 跳转必须和规则在同一次提交里，COMMIT 只能出现一次且在最后。 */
@@ -35,9 +35,20 @@ class KillSwitchTest {
         assertTrue(own in 0 until lines.indexOf("-A mr_ks -m owner --uid-owner 10123 -j mr_ks_b"))
     }
 
+    /**
+     * 双开空间等其他用户自己的 VPN 也叫 tunN，不能被白名单隔离一起拦掉；
+     * 但它们绑定本应用的 tun（源地址是本应用 TUN 的地址）仍要拦，主用户白名单外的应用照旧全拦。
+     */
+    @Test
+    fun otherUsersVpnIsNotIsolated() {
+        val other = lines.indexOf("-A mr_ks_t ! -s 198.18.0.0/30 -m owner --uid-owner 100000-2147483647 -j RETURN")
+        assertTrue(other in 0 until lines.indexOf("-A mr_ks_t -j REJECT"))
+        assertEquals("-A mr_ks_t -j REJECT", lines.last { it.startsWith("-A mr_ks_t") })
+    }
+
     @Test
     fun globalModeCoversAllAppsWithoutIsolation() {
-        val global = KillSwitch.table(null, 10200, emptyList())
+        val global = KillSwitch.table(null, 10200, emptyList(), "198.18.0.0/30")
         assertTrue(global.contains("-A mr_ks -m owner --uid-owner 10000-29999 -j mr_ks_b"))
         assertFalse(global.contains("-j mr_ks_t"))
     }

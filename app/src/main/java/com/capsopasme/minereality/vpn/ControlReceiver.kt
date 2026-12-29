@@ -144,11 +144,12 @@ class ControlReceiver : BroadcastReceiver() {
             done = true
             listener?.let { VpnStatus.removeListener(it) }
             timeout?.let { main.removeCallbacks(it) }
-            // 内核报错可能带节点地址，不交给调用方
-            val message = LogRedactor.redact(error ?: VpnStatus.error.orEmpty(), Store.load(app).nodes)
+            // 内核报错可能带节点地址，没有备注的节点名就是"地址:端口"：都不交给调用方
+            val nodes = Store.load(app).nodes
+            val message = LogRedactor.redact(error ?: VpnStatus.error.orEmpty(), nodes)
             val data = JSONObject()
                 .put("state", stateName(VpnStatus.effectiveState(app))) // 与磁贴一致
-                .put("node", VpnStatus.nodeName)
+                .put("node", LogRedactor.redact(VpnStatus.nodeName, nodes))
                 .put("error", message)
                 .put("killSwitch", KillSwitch.isActive(app))
             pending.setResult(resultCode, data.toString(), null)

@@ -8,11 +8,11 @@
 
 ## 1. 内核
 
-- 锁定 **sing-box 1.14.10**（`libbox.properties`，核对源码提交而不只是标签；Go 版本与上游发布一致），CI 从源码编译 libbox AAR，只升 1.14.x 补丁版本。
+- 锁定 **sing-box 1.14.12**（`libbox.properties`，核对源码提交而不只是标签；Go 版本与上游发布一致），CI 从源码编译 libbox AAR，只升 1.14.x 补丁版本。
 - 编译标签只保留 `with_utls`（Reality 必需）、`with_gvisor`（TUN mixed 栈的 UDP）以及上游要求的 `http2legacy` 与链接标签；QUIC、WireGuard、Clash API、naive、Tailscale 等全部不编译。
 - 只出 `arm64-v8a`，`-androidapi 33`。
 - 配置只使用 1.14 新写法，避开 1.16 将删除的字段：不用 DNS 规则旧地址过滤字段、`strategy` 动作选项、`independent_cache`、`store_rdrc`、`download_detour`。
-- 待 1.15 正式版后单独评估：新 TUN TCP/IP 栈（官方称能效与内存更优）、Android root auto_redirect。
+- 待 1.15 正式版后单独评估：新 TUN TCP/IP 栈（官方称能效与内存更优）、Android root auto_redirect、Reality 握手分片；届时 `"stack": "mixed"` 会成为弃用写法，要一并删掉（见 §18）。
 - 许可证 GPL-3.0-or-later；遵守 sing-box 条款，不使用其名称或暗示关联。
 
 ## 2. 架构
@@ -21,7 +21,7 @@
 - 进程拆分：
   - `:vpn` 进程：VpnService、libbox、TileService。不加载 UI 代码。
   - 主进程：Compose 界面。界面不可见时可被系统回收，不影响 VPN。
-  - 进程间通信：libbox CommandServer/CommandClient（unix socket），界面不可见时断开，零轮询。
+  - 进程间通信：自己的 AIDL 接口（`IVpnService` / `IVpnCallback`），状态变化时推送；界面不可见时解绑，零轮询。不用 libbox 的 CommandClient，也不启动它的 unix socket 监听（见 §13）。
 
 ## 3. 已定决策
 
@@ -29,17 +29,17 @@
 |---|---|---|
 | 1 | 白名单内是否分流 | **境外全部走代理**。白名单本身即分流，不按域名分流；国内 IP 默认拦截、可改直连（v0.9.5，见 §17）。私有/局域网地址在内核层排除 |
 | 2 | 传输与 IPv6 | **只支持 TCP + `xtls-rprx-vision`**；其他 `type` 导入时明确报错。IPv6 进 TUN 后立即拒绝、DNS 仅返回 IPv4；设置项"服务端支持 IPv6"默认关 |
-| 3 | 节点 | **多节点手动切换**，所有节点放在一个 selector 中，切换不重建 TUN、只中断旧连接；无 urltest/自动选择，延迟测试仅手动 |
+| 3 | 节点 | **多节点手动切换**，配置里只有当前节点，切换时整体重载（实测 0.22 s、不漏流量，见 §8）；无 urltest/自动选择，延迟测试仅手动 |
 | 4 | 磁贴与外部控制 | v1 只有自带磁贴；M6 再加 signature 级权限保护的开关接口（需与 Assistant 同签名，否则 Assistant 走 root `am`） |
 | 5 | root 增强 | 可选。检测到 root 时在设置里显示"一键优化"：免 VPN 授权弹窗、deviceidle 白名单、待机分组 active。一次性命令，不常驻 root 进程 |
 
 ## 4. 功能
 
 ### 4.1 VLESS-Reality
-- 组合：TCP + `flow: xtls-rprx-vision` + uTLS（只允许 chrome / firefox / safari / edge，其余含 `random` / `randomized` 一律回落 chrome）+ Reality（`pbk` / `sid` / `sni` / `spx`），UDP 用 `xudp`。
+- 组合：TCP + `flow: xtls-rprx-vision` + uTLS（只允许 chrome / firefox / safari，其余含 `edge` / `random` / `randomized` 一律回落 chrome，见 §18）+ Reality（`pbk` / `sid` / `sni`），UDP 用 `xudp`。链接里的 `spx`、`alpn` 忽略：内核的 Reality 客户端不用它们。
 - vision 与 mux 互斥 → 不提供 mux。
 - sing-box 不支持 Xray 的 XHTTP 传输。
-- 导入：`vless://` 链接（逐字段报错）、手动表单；扫码为可选。
+- 导入：只有 `vless://` 链接（可多行，逐字段报错；能用但打了折扣的会提示）。没有手动表单和节点编辑：改链接重新导入。
 - 订阅：v1 不做；以后若做也只手动刷新。
 
 ### 4.2 分应用白名单
@@ -124,6 +124,7 @@
 | v0.9.2 | VPN 网络异步登记竞态、断网保护标记与回滚代际（见 §15） |
 | v0.9.4 | 内核 1.14.10；第三份外部审查的逐条核对与修复（见 §16） |
 | v0.9.5 | 防回国流量：按目标 IP 拦截或直连国内（见 §17） |
+| v0.10.0 | 改名 MineReal；内核 1.14.12；第四份外部审查的逐条核对与修复（见 §18） |
 
 实测后对原规划的修正：
 
@@ -193,13 +194,13 @@ am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
 
 | 项 | 处理 |
 |---|---|
-| 本地 socks/http 入站、clash API | 从未开启；内核控制接口是私有目录里的 unix socket |
+| 本地 socks/http 入站、clash API | 从未开启；内核控制接口的 unix socket 也不监听（v0.9.0 起） |
 | VPN 进程被杀后白名单应用直连 | 断网保护（root iptables，见下）+ `START_STICKY` 自动重连 |
-| uTLS 指纹 | 只允许四种主流浏览器指纹 |
+| uTLS 指纹 | 只允许三种主流浏览器指纹（v0.10.0 去掉 edge，见 §18） |
 | 设备间迁移带走节点凭据 | `dataExtractionRules` 排除全部数据（`allowBackup=false` 挡不住 Android 12+ 的设备迁移） |
 | 节点用域名 | 节点列表提示：连接前经运营商 DNS 明文解析 |
 | 私人 DNS 严格模式 | 设置页提示：查询直接发给该解析器，不经过远端 DNS |
-| 复制日志 | 抹掉服务器/UUID/公钥/short id，剪贴内容标为敏感 |
+| 复制日志 | 抹掉服务器 / UUID / 公钥 / SNI / 8 位以上的 short id，公网 IP 换成编号，剪贴内容标为敏感 |
 | 锁屏 | 通知 `VISIBILITY_SECRET`，磁贴锁屏时不显示节点名 |
 | 「打开并连接」入口 | 改为不导出的 activity-alias，其他应用无法让 VPN 连上 |
 | TUN 地址上的 system 栈监听端口 | 不改：换 gvisor 栈费电。本机任何应用都能连到该端口（可被扫描发现）；未知连接不会被转发，上游 sing-tun 不关闭它们的句柄泄漏已在 1.14.10 修复 |
@@ -240,7 +241,7 @@ am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
 
 审查中判断为不成立或不采纳的：logcat 泄漏（release 下 libbox 不写 logcat）；按 Light Doze 暂停（会关闭空闲连接、影响推送，上游也只处理深度休眠）；拦截 `AID_DNS`（会让所有应用断 DNS）；`exitForeground` 竞态（`startInternal` 会重新进入前台）。
 `SO_BINDTODEVICE("tun0")` 绕过白名单：**真机已复现**（白名单外的 Termux 执行 `curl --interface tun0 https://ifconfig.me` 返回节点出口 IP）。
-处理：断网保护开启且使用白名单时，iptables 增加链 `mr_ks_t`，`OUTPUT -o tun+` 只放行白名单 UID、本应用、`AID_DNS`(1051) 和无所属 socket 的内核包，其余 `REJECT`。
+处理：断网保护开启且使用白名单时，iptables 增加链 `mr_ks_t`，`OUTPUT -o tun+` 只放行白名单 UID、本应用、`AID_DNS`(1051)、无所属 socket 的内核包，以及双开空间等其他用户自己的 VPN（v0.10.0，见 §18），其余 `REJECT`。
 未开断网保护（无 root）时无法拦截，这是安卓内核行为，非 root 客户端普遍存在；全局模式下所有应用本就走 VPN，不涉及。
 
 ## 14. 复查修复（v0.9.1）
@@ -284,7 +285,7 @@ am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
 直接受益的上游修复：
 
 - system 栈不关闭未知 TCP 连接（句柄泄漏，§12 里记的那条）、TCP NAT 与流表在连接高峰后不释放内存；
-- TCP DNS 复用到已经断掉的连接会卡住：空闲超过 10 秒（或服务器通告的时长）就换新连接。代价是空闲后的第一次查询多一次握手，应用随后的连接本来也要新建，不改用 DoH；
+- TCP DNS 复用到已经断掉的连接会卡住：空闲超过 10 秒（或服务器通告的时长）就换新连接。代价是空闲后的第一次查询多一次握手，应用随后的连接本来也要新建，不改用 DoH（1.14.11 起上游去掉了固定的 10 秒，见 §18）；
 - Reality 校验失败时的伪装请求改为后台执行，不再拖住连接；uTLS 的 ALPS 扩展与 ALPN 不一致（可被识别）已修正；
 - UDP 突发丢包。
 
@@ -313,7 +314,7 @@ am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
 | 同网卡换 IPv6 前缀不重置连接 | 原来的 /64 前缀全部消失才重置；临时地址轮换不触发 |
 | 恢复 Doze 豁免阻塞控制线程 | 放到单独线程 |
 | 无密钥时退回 debug 签名 | 构建失败；本地试装显式加参数 |
-| 最近任务缩略图 | 节点页、设置页不进缩略图。不用 `FLAG_SECURE`：会连主动截屏和 Assistant 看屏幕一起禁掉 |
+| 最近任务缩略图 | 节点页、设置页不进缩略图（v0.10.0 加上主页）。不用 `FLAG_SECURE`：会连主动截屏和 Assistant 看屏幕一起禁掉 |
 | 功耗脚本残留 | `umask 077`，用完删除中间文件 |
 
 ### 不采纳
@@ -343,10 +344,10 @@ am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
 
 **做法**：路由规则最后一条匹配国内 IP 列表。
 
-| 设置「国内网站」 | 行为 |
+| 设置「国内 IP」（v0.10.0 前叫「国内网站」） | 行为 |
 |---|---|
 | 拦截（默认） | 直接拒绝。配置里没有 `direct` 出口，不存在任何绕开节点的路 |
-| 直连 | 增加 `direct` 出口，只有命中列表的走它。国内网站能打开，但会看到真实 IP |
+| 直连 | 增加 `direct` 出口，只有命中列表的走它。国内 IP 能连上，但对方会看到真实 IP |
 
 没有"照旧走节点"这一档：那正是要避免的。
 
@@ -371,5 +372,54 @@ am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
 
 - 上游 `SagerNet/sing-geoip`，来源提交与哈希记在 `geoip.properties`。对照 APNIC 登记表：IPv4 覆盖率 100%，列表外溢 0.01%；IPv6 覆盖率 71%（「服务端支持 IPv6」默认关闭，此时 IPv6 一律拒绝，不受影响）。
 - 发新版本前运行 `scripts/update-geoip.sh`。CI 每次用 `scripts/check-geoip.sh` 核对哈希，并用一批已知的国内外地址逐个验证。
-- 新分配的地址在更新前可能漏过；国内网站若使用境外 CDN，会照常走节点，那不属于回国流量。
+- 新分配的地址在更新前可能漏过。
+- **管的是国内 IP，不是国内网站**：域名经节点由 1.1.1.1 解析，在境外有服务器的国内网站（百度首页、淘宝、B 站等）会拿到香港或海外的 IP，两种设置下都照常走节点。那不属于回国流量，所以不处理；代价是「拦截」时有的网站能打开、有的显示不全，「直连」时也不是全部直连。
 - App 只管这台手机。要覆盖用同一节点的其他设备，需要在服务端也拒绝国内 IP。
+
+## 18. 内核 1.14.12 与第四份外部审查（v0.10.0）
+
+### 1.14.10 → 1.14.12
+
+配置写法、libbox 接口、编译参数、Go 与 gomobile 版本都不用改。与我们有关的：
+
+| 上游改动 | 影响 |
+|---|---|
+| Vision 填充与 TCP DNS 会把没清零的旧内存发出去（1.14.11） | 修复，升级的主要理由。前者只有节点能看到，后者会让部分 DNS 查询内容错乱 |
+| 带 TCP 保活选项的 DNS 查询绕过缓存（1.14.11） | 修复，少一些经节点的往返 |
+| 域名规则不认末尾带点的写法（1.14.12） | 修复，`router.lan.` 这样的查询也会交给当前网络 |
+| 复用的 TCP DNS 连接不再固定 10 秒过期（1.14.11） | **有得有失**：空闲后少一次握手；但手机到节点这一段若悄悄断掉（没收到断开通知），醒来后第一批查询最多卡 10 秒，之后内核才换新连接。换网和深度休眠会主动重置，不受影响。若真机上出现"亮屏后偶尔卡一下"，先怀疑这里 |
+
+### 采纳
+
+| 审查项 | 处理 |
+|---|---|
+| `edge` 指纹（F-01） | 去掉，回落 chrome，已导入的节点同样生效。实测 Xray 26.9.30 服务端：chrome / firefox / safari 能连，edge 被当成陌生访客。剩下三种都能用，所以不加指纹显示和节点编辑 |
+| 关闭「局域网不走代理」后私有地址发到节点（F-02） | 私有地址、`100.64.0.0/10`、`240.0.0.0/4` 一律本地拒绝，与开关无关。实测旧规则下 `10.0.0.1`、`172.17.0.1`、`100.100.2.136` 都会到达节点，新规则下都不会。代价：不能再借节点访问它的内网 |
+| 「国内网站」名不副实（F-03） | 改叫「国内 IP」并说明境外有服务器的网站照常走节点。行为不变，理由见 §17 |
+| 内核发送未清零的内存（F-04） | 升级 1.14.12 |
+| 链接带 `pqv`（F-05） | 照常导入并提示。实测开了 ML-DSA-65 的服务端能连上，只是不做这一层校验 |
+| 链接解析（F-07） | 不再用 `java.net.URI`：下划线主机名、中文域名（转 `xn--`）能导入，用不到的参数写得不规范也不影响，报错指向真正的问题 |
+| Go 崩溃报告一直留在磁盘上（F-08） | 内核打开崩溃输出文件后立即删掉它，内容随进程消失。要排查崩溃看系统的 `/data/tombstones` |
+| 节点地址外露（F-09） | 主页不进最近任务缩略图；遥控返回的节点名也脱敏；日志脱敏补上 `::` 开头的 IPv6 与 8 位以上的 short id；删除节点时一并删除 `.bad` 备份 |
+| 白名单隔离误伤其他用户的 VPN（F-10） | 其他用户（双开空间、工作资料）的应用从 tun 发出时，只要源地址不是本应用 TUN 的地址就放行；绑定本应用的 tun 仍然拦截。已在 Linux 上用两个 tun 实测 |
+| 空的 short id（F-11） | 导入时提示一次。它本身合法，不在列表里常驻警告 |
+| 私人 DNS 判断（F-12） | 先看系统设置再看网络属性：没有网络时也能认出严格模式，刚关掉时不再闪一下旧提示 |
+| CI 顺序（F-13） | 测试移到解码签名之前 |
+| 「粘贴」没反应（F-15） | 总会填进去；没有链接时说明原因 |
+| 本文档与代码不符（F-16） | 已改正 §2、§3、§4.1、§12 |
+
+### 不采纳或推迟
+
+| 审查项 | 原因 |
+|---|---|
+| Reality 握手分片、换回不带后量子的握手（F-06） | 1.14.x 没有这个选项，1.15 才支持分片。等 1.15 正式版一起评估 |
+| 内核固定自称客户端版本 1.8.2（F-06） | 上游写死的，1.15 测试版也一样。服务端设了更高的 `minClientVer`、或用 Xray 26.7.11–26.7.28（默认要求 26.3.27）时连不上：升级到 26.9.9 以上，或把 `minClientVer` 设为 `1.8.2` |
+| `"stack": "mixed"` 在 1.15 弃用（F-14） | 1.14 里仍是正式写法，明确写出来才能保证一直用 mixed 栈。升 1.15 时 `check-config.sh` 会直接报出来 |
+| 启动途中崩溃留下 `configuration.json`（F-08 后半） | 下次服务创建时会删。同目录的 `profile.json` 本来就有同样的内容、受同样的保护，单独处理没有意义 |
+| 按域名识别国内网站（F-03） | 需要 sniff 或 `reverse_mapping` 加域名列表，换来的只是界面名称更贴切。不值得增加内存和误判 |
+
+### 已知限制
+
+- 双开空间里再装一份本应用时，两份的 TUN 地址相同，主空间的断网保护会把另一份的流量也拦掉。其他 VPN 应用不受影响。
+
+审查中不准确的地方：`sing-tun` 的更新不只涉及 Windows，也动了 system 栈的 NAT 表（核对过，只是等价改写）；TCP DNS 连接复用并非纯粹的改进（见上表）。

@@ -156,6 +156,8 @@ object Store {
      *   不能拒绝写入，否则损坏之后导入节点、改设置会永远静默失效。
      * - I/O 错误：重试一次，仍失败返回 null，什么都不写。调用方据此保持原样并提示，
      *   不能拿空配置当结果（例如删节点时会误判"节点删光了"而断开 VPN）。
+     *
+     * 删除了节点时，损坏备份也一并删除：里面可能还有这个节点的明文凭据。
      */
     fun update(context: Context, transform: (Profile) -> Profile): Profile? = synchronized(lock) {
         var r = read(context)
@@ -175,6 +177,7 @@ object Store {
             android.util.Log.w(TAG, "save failed", e)
             return null
         }
+        if (nodeRemoved(current, next)) deleteBackups(context.filesDir)
         next
     }
 
@@ -182,7 +185,15 @@ object Store {
     private fun backup(context: Context, raw: String): Boolean = runCatching {
         val keep = File(context.filesDir, "$FILE.${System.currentTimeMillis()}.bad")
         keep.writeText(raw)
-        context.filesDir.listFiles { f -> f.name.startsWith("$FILE.") && f.name.endsWith(".bad") && f != keep }
-            ?.forEach { it.delete() }
+        deleteBackups(context.filesDir, keep)
     }.onFailure { android.util.Log.w(TAG, "backup failed", it) }.isSuccess
+
+    internal fun nodeRemoved(before: Profile, after: Profile): Boolean {
+        val kept = after.nodes.mapTo(HashSet()) { it.id }
+        return before.nodes.any { it.id !in kept }
+    }
+
+    internal fun deleteBackups(dir: File, keep: File? = null) {
+        dir.listFiles { f -> f.name.startsWith("$FILE.") && f.name.endsWith(".bad") && f != keep }?.forEach { it.delete() }
+    }
 }

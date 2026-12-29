@@ -572,7 +572,7 @@ class MineVpnService : VpnService() {
                 it.fixAndroidStack = false
                 it.logMaxLines = 300
                 it.debug = BuildConfig.DEBUG
-                it.crashReportSource = "vpn"
+                it.crashReportSource = BoxFiles.CRASH_SOURCE
                 it.appVersion = BuildConfig.VERSION_CODE.toString()
                 it.appMarketingVersion = BuildConfig.VERSION_NAME
                 it.oomKillerEnabled = false
@@ -580,6 +580,10 @@ class MineVpnService : VpnService() {
                 it.powerReportEnabled = false
             },
         )
+        // setup 把 Go 的崩溃输出指向工作目录里的文件，下次启动时再归档，从不清理。本应用不收集崩溃报告，
+        // 里面却可能有节点地址和访问的域名：打开之后就删掉，内核仍写得进去，但进程一退出内容就没了。
+        // 需要排查时，系统自己会留一份 native 崩溃记录（/data/tombstones，要 root）。
+        BoxFiles.removeCrashReports(work)
         libboxReady = true
     }
 

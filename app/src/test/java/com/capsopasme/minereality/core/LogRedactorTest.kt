@@ -28,6 +28,29 @@ class LogRedactorTest {
         check("to 2606:4700:4700:0:0:0:0:1111 end", "to <ip1> end")
     }
 
+    /** 只有 :: 和 ::1 不含信息，其余 :: 开头的地址同样要换掉。 */
+    @Test
+    fun ipv6StartingWithDoubleColon() {
+        check("dial [::cb00:7107]:443, [::ffff:cb00:7107]:443", "dial [<ip1>]:443, [<ip2>]:443")
+        check("from ::ffff:203.0.113.7 to ::ffff:192.168.1.1", "from ::ffff:<ip1> to ::ffff:192.168.1.1")
+    }
+
+    @Test
+    fun shortId() {
+        val full = node.copy(shortId = "0123456789abcdef")
+        assertEquals("sid <sid>", LogRedactor.redact("sid 0123456789ABCDEF", listOf(full)))
+        // 太短的不替换，否则时间、端口会被改得面目全非
+        assertEquals("12:01:01 port 40123", LogRedactor.redact("12:01:01 port 40123", listOf(node.copy(shortId = "01"))))
+    }
+
+    /** 链接没有备注时节点名就是"地址:端口"，遥控返回它之前要脱敏；用户自己起的名字保持原样。 */
+    @Test
+    fun nodeName() {
+        check("node.example.com:443", "<server>:443")
+        check("香港 01", "香港 01")
+        assertEquals("[<server>]:443", LogRedactor.redact("[2001:db8::7]:443", listOf(node.copy(server = "2001:db8::7"))))
+    }
+
     @Test
     fun keepsWhatIsNotSensitive() {
         for (s in listOf(
