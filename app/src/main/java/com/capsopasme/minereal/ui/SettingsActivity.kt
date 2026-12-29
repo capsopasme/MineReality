@@ -55,6 +55,8 @@ class SettingsActivity : ComponentActivity() {
     private var killSwitchBusy by mutableStateOf(false)
     private var killSwitchMessage by mutableStateOf<String?>(null)
     private var pageResumed = false
+    /** 上次应用改动之后，用户重新打开过断网保护（见 [Settings.needsReload]）。 */
+    private var killSwitchReenabled = false
     private lateinit var client: VpnClient
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -87,10 +89,14 @@ class SettingsActivity : ComponentActivity() {
     }
 
     private fun applyChanges() {
-        if (settings == initial) return
+        val reenabled = killSwitchReenabled
+        killSwitchReenabled = false
+        if (!settings.needsReload(initial, reenabled) { KillSwitch.isConfirmed(this) }) return
         val debugTurnedOff = initial.debugLog && !settings.debugLog
         initial = settings
         client.reload()
+        // 关掉断网保护时 VPN 还在、离开本页前却意外退出了：没有服务来移除规则，这里补上
+        if (!settings.killSwitch && !killSwitchBusy && !client.serviceRunning() && KillSwitch.isActive(this)) removeLeftoverRules()
         // 正在运行时由服务在重载中重新开始日志；没在运行就没人处理，访问记录会一直留到下次连接
         if (debugTurnedOff && !client.serviceRunning()) runCatching { BoxFiles.logFile(this).delete() }
     }
@@ -142,26 +148,49 @@ class SettingsActivity : ComponentActivity() {
         }, "restore-exemption").start()
     }
 
-    /** 打开前先确认有 root；关闭时立即移除规则（VPN 没在运行时也可能有残留规则）。 */
+    /**
+     * VPN 运行时本页只保存设置，规则由服务在离开本页的重载中写入或移除。不能在这里先删：
+     * 关掉又重新打开时设置和进来时一样、不会重载，开关显示已打开，内核里却没有任何规则。
+     */
     private fun setKillSwitch(on: Boolean) {
         if (killSwitchBusy) return
-        killSwitchBusy = true
         killSwitchMessage = null
+        if (on) {
+            enableKillSwitch()
+        } else if (update { it.copy(killSwitch = false) } && !client.serviceRunning()) {
+            // 没有服务来移除：VPN 意外退出后可能有残留规则
+            removeLeftoverRules()
+        }
+    }
+
+    /** 先确认有 root 才打开。 */
+    private fun enableKillSwitch() {
+        killSwitchBusy = true
         Thread({
-            val r = if (on) KillSwitch.checkRoot() else KillSwitch.remove(applicationContext)
+            val r = KillSwitch.checkRoot()
             runOnUiThread {
                 killSwitchBusy = false
-                if (on && !r.ok) {
+                if (!r.ok) {
                     killSwitchMessage = r.message
-                } else {
-                    // 连接中时离开本页会重载，按新设置写入或移除规则
-                    update { it.copy(killSwitch = on) }
-                    if (!r.ok) killSwitchMessage = r.message
+                } else if (update { it.copy(killSwitch = true) }) {
+                    killSwitchReenabled = true
                     // root 检查最长 10 秒：结果回来时用户可能已经离开本页（onPause 那次重载已经过去），这里补上
                     if (!pageResumed) applyChanges()
                 }
             }
-        }, "killswitch-toggle").start()
+        }, "killswitch-check").start()
+    }
+
+    /** 只在 VPN 没有运行时调用。 */
+    private fun removeLeftoverRules() {
+        killSwitchBusy = true
+        Thread({
+            val r = KillSwitch.remove(applicationContext)
+            runOnUiThread {
+                killSwitchBusy = false
+                if (!r.ok) killSwitchMessage = r.message
+            }
+        }, "killswitch-remove").start()
     }
 
     private fun requestIgnoreBattery() {

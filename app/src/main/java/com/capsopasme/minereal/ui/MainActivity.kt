@@ -127,7 +127,7 @@ class MainActivity : ComponentActivity() {
         setRecentsScreenshotEnabled(false) // 节点名和报错里可能有节点地址：不进最近任务的缩略图，主动截屏不受影响
         client = VpnClient(applicationContext) { s ->
             serviceSnapshot = s
-            snapshot = s
+            snapshot = snapshot.then(s)
             // 服务报告已连接、系统里却没有本应用的 VPN 网络：和磁贴一样显示"未连接"，点开关由服务原地重连。
             // 但不在回调当下判定（网络可能还在登记中），宽限期后再核对一次。
             ui.removeCallbacks(networkRecheck)
@@ -234,6 +234,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         onScreen = false
         stateKnown = false
+        // 离开期间可能又从磁贴连接、断开过：回来时不再显示之前的失败原因
+        if (snapshot.state == VpnState.STOPPED) snapshot = snapshot.copy(error = null)
         ui.removeCallbacks(networkRecheck)
         client.unbind()
         unregisterReceiver(stoppedReceiver)

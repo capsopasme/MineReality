@@ -47,6 +47,14 @@ data class Settings(
     /** 这个应用是否靠白名单进 VPN。全局模式按整段 UID 覆盖，不看名单。 */
     fun isWhitelisted(packageName: String): Boolean = !globalProxy && packageName in allowedApps
 
+    /**
+     * 离开设置页时要不要让运行中的服务重载。
+     * 设置没变通常不用；例外是用户重新打开了断网保护、而规则其实不在（例如连接时还没授权 root，
+     * 看到提示后授权并重开）：设置前后一样，但必须重载一次才会写入规则。
+     */
+    fun needsReload(before: Settings, killSwitchReenabled: Boolean, rulesConfirmed: () -> Boolean): Boolean =
+        this != before || (killSwitchReenabled && killSwitch && !rulesConfirmed())
+
     fun toJson(): JSONObject = JSONObject()
         .put("allowedApps", JSONArray(allowedApps.sorted()))
         .put("globalProxy", globalProxy)
