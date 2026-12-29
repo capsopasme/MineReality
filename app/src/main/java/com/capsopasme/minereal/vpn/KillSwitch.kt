@@ -160,12 +160,18 @@ object KillSwitch {
 
     private fun validMarker(context: Context, name: String): Boolean {
         val f = File(context.filesDir, name)
-        if (!f.exists()) return false
-        val saved = runCatching { f.readText().trim().toInt() }.getOrNull()
+        return f.exists() && markerValid(f, bootCount(context))
+    }
+
+    /**
+     * 只读，绝不删除：界面进程读的时候，VPN 进程可能正写到一半（文件还是空的），或刚要换掉上次开机留下的旧标记。
+     * 以前读到无效内容就删，会误删刚写好的标记，断开时就没人去移除规则了。
+     * 过期的标记留着无害：开机次数对不上就不算数，下次写入或移除时自然处理掉。
+     */
+    internal fun markerValid(f: File, boot: Int): Boolean {
+        val saved = runCatching { f.readText().trim().toInt() }.getOrNull() ?: return false
         // 读不到开机次数（-1）时不能判定"同一次开机"，否则标记会永远有效
-        if (saved != null && saved >= 0 && saved == bootCount(context)) return true
-        f.delete()
-        return false
+        return saved >= 0 && saved == boot
     }
 
     // ---------------------------------------------------------------- 内部

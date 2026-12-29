@@ -3,9 +3,13 @@ package com.capsopasme.minereal.vpn
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class KillSwitchTest {
+    @get:Rule val tmp = TemporaryFolder()
+
     private val table = KillSwitch.table(setOf(10123, 20123), 10200, listOf("192.168.0.0/16"), "198.18.0.0/30", "tun1")
     private val lines = table.lines()
 
@@ -60,6 +64,19 @@ class KillSwitchTest {
         val global = KillSwitch.table(null, 10200, emptyList(), "198.18.0.0/30", "tun1")
         assertTrue(global.contains("-A mr_ks -m owner --uid-owner 10000-29999 -j mr_ks_b"))
         assertFalse(global.contains("-j mr_ks_t"))
+    }
+
+    /** 只有本次开机写的标记有效；读到什么都不能删，另一个进程可能正写到一半。 */
+    @Test
+    fun readingMarkersNeverDeletesThem() {
+        val f = tmp.newFile("killswitch")
+        for ((content, valid) in listOf("7" to true, "7\n" to true, "6" to false, "-1" to false, "" to false, "x" to false)) {
+            f.writeText(content)
+            assertEquals(content, valid, KillSwitch.markerValid(f, 7))
+            assertFalse(content, content == "-1" && KillSwitch.markerValid(f, -1))
+            assertTrue(content, f.exists())
+        }
+        assertFalse(KillSwitch.markerValid(java.io.File(tmp.root, "missing"), 7))
     }
 
     @Test
