@@ -1,4 +1,4 @@
-# MineReality
+# MineReal
 
 极低功耗、极致稳定的 Android VPN 客户端，只做一件事：**VLESS + Reality**。
 

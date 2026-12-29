@@ -38,19 +38,19 @@ if (!hasReleaseSigning && !allowDebugSigning) {
 }
 
 android {
-    namespace = "com.capsopasme.minereality"
+    namespace = "com.capsopasme.minereal"
     compileSdk = 37
     compileSdkMinor = 1
 
     defaultConfig {
-        applicationId = "com.capsopasme.minereality"
+        applicationId = "com.capsopasme.minereal"
         minSdk = 33
         targetSdk = 36
         versionCode = versionProps.getProperty("VERSION_CODE").toInt()
         versionName = versionProps.getProperty("VERSION_NAME")
         buildConfigField("String", "SING_BOX_VERSION", "\"${libboxProps.getProperty("SING_BOX_VERSION")}\"")
         ndk { abiFilters += "arm64-v8a" }
-        base.archivesName.set("MineReality-$versionName")
+        base.archivesName.set("MineReal-$versionName")
     }
 
     signingConfigs {
