@@ -100,22 +100,26 @@ class NodesActivity : ComponentActivity() {
         if (!running || profile.selected == null) runCatching { BoxFiles.logFile(this).delete() }
     }
 
-    /**
-     * @param onNotice 已导入、但有需要用户知道的事。
-     * @return 给对话框显示的错误文本；null 表示全部成功。
-     */
-    private fun importLinks(text: String, onNotice: (String) -> Unit): String? {
+    /** 导入之后对话框的样子。[message] 为 null 表示全部成功；[text] 是留在输入框里的内容。 */
+    private class ImportResult(val message: String?, val text: String)
+
+    /** @param onNotice 已导入、但有需要用户知道的事。 */
+    private fun importLinks(text: String, onNotice: (String) -> Unit): ImportResult {
         val r = VlessLink.parseAll(text)
         if (r.nodes.isNotEmpty()) {
             profile = Store.update(this) { p ->
                 p.copy(nodes = p.nodes + r.nodes, selectedId = p.selectedId ?: r.nodes.first().id)
-            } ?: return "保存失败，节点没有导入，请重试"
+            } ?: return ImportResult("保存失败，节点没有导入，请重试", text)
         }
         if (r.notices.isNotEmpty()) onNotice(r.notices.joinToString("\n"))
         return when {
-            r.errors.isEmpty() -> null
-            r.nodes.isEmpty() -> r.errors.joinToString("\n")
-            else -> "已导入 ${r.nodes.size} 个，其余失败：\n" + r.errors.joinToString("\n")
+            r.errors.isEmpty() -> ImportResult(null, "")
+            r.nodes.isEmpty() -> ImportResult(r.errors.joinToString("\n"), text)
+            // 输入框里只留没成功的行：再点一次「导入」不会把已经成功的重复添加
+            else -> ImportResult(
+                "已导入 ${r.nodes.size} 个，剩下的没有成功：\n" + r.errors.joinToString("\n"),
+                r.failed.joinToString("\n"),
+            )
         }
     }
 
@@ -268,7 +272,12 @@ class NodesActivity : ComponentActivity() {
             confirmEnabled = text.isNotBlank(),
             onConfirm = {
                 val result = importLinks(text, onNotice)
-                if (result == null) onDismiss() else message = result
+                if (result.message == null) {
+                    onDismiss()
+                } else {
+                    text = result.text
+                    message = result.message
+                }
             },
             extra = {
                 // 主动点粘贴时总要有反应：不是链接也照样填进去，并说明原因

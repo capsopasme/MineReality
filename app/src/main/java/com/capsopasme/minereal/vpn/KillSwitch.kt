@@ -61,6 +61,9 @@ object KillSwitch {
     /** 主用户以外的全部 UID：双开空间（user 999）、工作资料、手机分身等，每个用户占 [PER_USER_RANGE] 个。 */
     private const val OTHER_USERS_UID_RANGE = "100000-2147483647"
 
+    /** 系统给 VPN 网卡起的名字。 */
+    private val TUN_NAME = Regex("^tun\\d{1,4}$")
+
     class Result(val ok: Boolean, val message: String? = null)
 
     /**
@@ -88,11 +91,15 @@ object KillSwitch {
      * 写入（或替换）规则。
      * @param uids 要保护的应用 UID；null 表示全局模式（保护所有普通应用）。
      * @param ownUid 本应用 UID，永不拦截。
+     * @param tunName 本应用 TUN 此刻的网卡名。重建 TUN 后会变，所以每次连接/重载都要重新写入规则。
      */
-    fun apply(context: Context, uids: Set<Int>?, ownUid: Int, bypassLan: Boolean): Result {
+    fun apply(context: Context, uids: Set<Int>?, ownUid: Int, bypassLan: Boolean, tunName: String?): Result {
+        // 要拼进 root 脚本，只认系统给 VPN 起的名字
+        val tun = tunName?.takeIf { TUN_NAME.matches(it) }
+        if (tun == null) Log.w(TAG, "unknown tun name, other users' VPNs stay blocked")
         val script = buildString {
-            append(restore("iptables", table(uids, ownUid, if (bypassLan) LAN4 else emptyList(), ConfigBuilder.TUN_NET4)))
-            append(restore("ip6tables", table(uids, ownUid, if (bypassLan) LAN6 else emptyList(), ConfigBuilder.TUN_NET6)))
+            append(restore("iptables", table(uids, ownUid, if (bypassLan) LAN4 else emptyList(), ConfigBuilder.TUN_NET4, tun)))
+            append(restore("ip6tables", table(uids, ownUid, if (bypassLan) LAN6 else emptyList(), ConfigBuilder.TUN_NET6, tun)))
             appendLine("exit 0")
         }
         val gen = generation.incrementAndGet()
@@ -183,8 +190,9 @@ object KillSwitch {
     /**
      * 自定义链的全部规则，不含结尾的 COMMIT（见 [restore]）。
      * @param tunNet 本应用 TUN 的网段（与 [lan] 同一协议族）。
+     * @param tunName 本应用 TUN 的网卡名；null 表示不知道，此时不给其他用户的 VPN 放行，宁可误拦也不漏。
      */
-    internal fun table(uids: Set<Int>?, ownUid: Int, lan: List<String>, tunNet: String) = buildString {
+    internal fun table(uids: Set<Int>?, ownUid: Int, lan: List<String>, tunNet: String, tunName: String?) = buildString {
         appendLine("*filter")
         // --noflush 下声明已存在的自定义链会先清空它，整张表在 COMMIT 时一次替换
         appendLine(":$CHAIN - [0:0]")
@@ -200,9 +208,12 @@ object KillSwitch {
             appendLine("-A $ISOLATE -m owner --uid-owner $AID_DNS -j RETURN")
             for (uid in uids.sorted()) appendLine("-A $ISOLATE -m owner --uid-owner $uid -j RETURN")
             // 双开空间等其他用户可以有自己的 VPN（tun1），而 iptables 是全机共用的：不能把它们一起拦掉。
-            // 靠源地址区分是谁的 tun：从本应用的 tun 发出时源地址就是它的地址，那种仍然拦截。
-            // 不按网卡名区分：重建 TUN 时系统会在 tun0 / tun1 之间切换。
-            appendLine("-A $ISOLATE ! -s $tunNet -m owner --uid-owner $OTHER_USERS_UID_RANGE -j RETURN")
+            // 必须同时满足"不是本应用的网卡"和"源地址不是本应用 TUN 的地址"：
+            // - 只看源地址不够：应用绑定本应用的 tun 时可以自己指定源地址（例如 Wi-Fi 的），照样能从节点出去（已复现）；
+            // - 只看网卡名不够：重建 TUN 时系统会在 tun0 / tun1 之间切换，到规则重写之前名字是旧的。
+            if (tunName != null) {
+                appendLine("-A $ISOLATE ! -s $tunNet ! -o $tunName -m owner --uid-owner $OTHER_USERS_UID_RANGE -j RETURN")
+            }
             appendLine("-A $ISOLATE -j REJECT")
         }
         appendLine("-A $CHAIN -m owner --uid-owner $ownUid -j RETURN")

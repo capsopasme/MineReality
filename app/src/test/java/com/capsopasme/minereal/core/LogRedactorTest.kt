@@ -43,12 +43,17 @@ class LogRedactorTest {
         assertEquals("12:01:01 port 40123", LogRedactor.redact("12:01:01 port 40123", listOf(node.copy(shortId = "01"))))
     }
 
-    /** 链接没有备注时节点名就是"地址:端口"，遥控返回它之前要脱敏；用户自己起的名字保持原样。 */
+    /** 遥控返回的节点名：带地址的整个不给（包括已经删掉的节点），用户自己起的名字保持原样。 */
     @Test
-    fun nodeName() {
-        check("node.example.com:443", "<server>:443")
-        check("香港 01", "香港 01")
-        assertEquals("[<server>]:443", LogRedactor.redact("[2001:db8::7]:443", listOf(node.copy(server = "2001:db8::7"))))
+    fun publicName() {
+        fun name(s: String, nodes: List<Node> = listOf(node)) = LogRedactor.publicName(s, nodes)
+        for (s in listOf("香港 01", "HK-01 (vision)", "日本", "")) assertEquals(s, name(s))
+        for (s in listOf("node.example.com:443", "203.0.113.7:443", "[2001:db8::7]:443", "my_node.example.com:8443")) {
+            assertEquals("", name(s))
+            assertEquals("", name(s, emptyList()))
+        }
+        assertEquals("", name("203.0.113.7 香港"))
+        assertEquals("", name("node.example.com 香港"))
     }
 
     @Test

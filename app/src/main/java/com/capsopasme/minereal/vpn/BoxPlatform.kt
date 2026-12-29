@@ -139,7 +139,10 @@ class BoxPlatform(
 
     override fun closeNeighborMonitor(listener: NeighborUpdateListener?) {}
 
-    override fun registerMyInterface(name: String?) {}
+    /** 内核每次建好 TUN 后报告它的网卡名（直接问的 fd，一定是当前这一个）。断网保护要用。 */
+    override fun registerMyInterface(name: String?) {
+        service.tunName = name
+    }
 
     override fun usePlatformShell(): Boolean = false
 

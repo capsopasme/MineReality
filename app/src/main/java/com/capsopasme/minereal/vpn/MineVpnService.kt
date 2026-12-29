@@ -57,10 +57,12 @@ class MineVpnService : VpnService() {
     /** openTun 可能在内核的线程里被调用，teardown 在控制线程读。 */
     @Volatile
     private var tunFd: ParcelFileDescriptor? = null
+    /** 本应用 TUN 的网卡名，由 [BoxPlatform] 在内核线程写入。 */
+    @Volatile var tunName: String? = null
     @Volatile private var nodeName: String = ""
     /** 连上时的 elapsedRealtime，未连接为 0；切换节点（重载）不重置。 */
     @Volatile private var connectedAt = 0L
-    private var idleReceiverRegistered = false
+    private var receiversRegistered = false
 
     override fun onCreate() {
         super.onCreate()
@@ -220,7 +222,7 @@ class MineVpnService : VpnService() {
                 removeConfigSnapshot()
             }
             nodeName = node.name
-            registerIdleReceiver()
+            registerReceivers()
             // tun 已建立，再写断网保护规则（先于 STARTED，界面收到状态时能读到规则是否生效）
             syncKillSwitch(profile.settings)
             // 等系统登记好 VPN 网络再报告：否则界面/磁贴马上去查会看不到它，误判"VPN 网络已丢失"
@@ -341,7 +343,7 @@ class MineVpnService : VpnService() {
             // 系统会把白名单应用的 SDK Sandbox 进程（uid + 10000）也纳入 VPN：同样要放行进 tun、拦住直连
             apps + apps.mapNotNull(KillSwitch::sdkSandboxUid)
         }
-        val result = KillSwitch.apply(this, uids, own, settings.bypassLan)
+        val result = KillSwitch.apply(this, uids, own, settings.bypassLan, tunName)
         if (!result.ok) killSwitchError = result.message ?: "断网保护未生效"
     }
 
@@ -370,7 +372,7 @@ class MineVpnService : VpnService() {
 
     private fun teardown() {
         watchLogSize(false)
-        unregisterIdleReceiver()
+        unregisterReceivers()
         commandServer?.let { server ->
             runCatching { server.closeService() }.onFailure { Log.w(TAG, "closeService", it) }
             runCatching { server.close() }.onFailure { Log.w(TAG, "close", it) }
@@ -378,6 +380,7 @@ class MineVpnService : VpnService() {
         commandServer = null
         tunFd?.let { runCatching { it.close() } }
         tunFd = null
+        tunName = null
         monitor.stop()
     }
 
@@ -531,7 +534,24 @@ class MineVpnService : VpnService() {
     private fun io.nekohasekai.libbox.RoutePrefix.toIpPrefix() =
         android.net.IpPrefix(java.net.InetAddress.getByName(address()), prefix())
 
-    // ---------------------------------------------------------------- Doze
+    // ---------------------------------------------------------------- 系统广播（只在连接期间注册）
+
+    /**
+     * 白名单应用卸载后重装会换 UID，而 VPN 和断网保护都按建立时的 UID 匹配，系统也不会更新它们：
+     * 不处理的话它会用真实 IP 直连，界面却仍显示已勾选。重载一次，按新的 UID 重建。
+     * 覆盖更新不换 UID，不处理。只有装应用时才触发，平时没有任何开销。
+     */
+    private val packageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            val pkg = intent.data?.schemeSpecificPart ?: return
+            post {
+                if (state != VpnState.STARTED || !Store.load(this@MineVpnService).settings.isWhitelisted(pkg)) return@post
+                Log.i(TAG, "whitelisted app reinstalled, reloading")
+                reloadInternal()
+            }
+        }
+    }
 
     private val idleReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -545,18 +565,24 @@ class MineVpnService : VpnService() {
         }
     }
 
-    private fun registerIdleReceiver() {
-        if (idleReceiverRegistered) return
+    private fun registerReceivers() {
+        if (receiversRegistered) return
         registerReceiver(idleReceiver, IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED), RECEIVER_NOT_EXPORTED)
-        idleReceiverRegistered = true
+        registerReceiver(
+            packageReceiver,
+            IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addDataScheme("package") },
+            RECEIVER_NOT_EXPORTED,
+        )
+        receiversRegistered = true
         // 广播只报告变化：若启动时（例如进程被杀后重建）设备已在深度休眠，立即补一次暂停。
         if (getSystemService(PowerManager::class.java).isDeviceIdleMode) commandServer?.pause()
     }
 
-    private fun unregisterIdleReceiver() {
-        if (!idleReceiverRegistered) return
+    private fun unregisterReceivers() {
+        if (!receiversRegistered) return
         runCatching { unregisterReceiver(idleReceiver) }
-        idleReceiverRegistered = false
+        runCatching { unregisterReceiver(packageReceiver) }
+        receiversRegistered = false
     }
 
     // ---------------------------------------------------------------- libbox
