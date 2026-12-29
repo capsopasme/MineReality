@@ -12,24 +12,30 @@ object VlessLink {
 
     class InvalidLinkException(message: String) : Exception(message)
 
-    /** 一次导入的结果。[notices] 不妨碍导入，但用户最好知道：可能连不上的原因，或少了一层校验。 */
-    class Result(val nodes: List<Node>, val errors: List<String>, val notices: List<String>)
+    /**
+     * 一次导入的结果。
+     * @property failed 没成功的原始行，与 [errors]（合并过重复的原因）对应。
+     * @property notices 不妨碍导入，但用户最好知道：可能连不上的原因，或少了一层校验。
+     */
+    class Result(val nodes: List<Node>, val errors: List<String>, val failed: List<String>, val notices: List<String>)
 
     /** 文本里可能有多行链接，逐行解析。 */
     fun parseAll(text: String): Result {
         val nodes = mutableListOf<Node>()
         val errors = mutableListOf<String>()
+        val failed = mutableListOf<String>()
         val notices = mutableListOf<String>()
         text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
             try {
                 nodes += parse(line, notices)
             } catch (e: InvalidLinkException) {
                 errors += e.message ?: "无法解析"
+                failed += line
             }
         }
         if (nodes.isEmpty() && errors.isEmpty()) errors += "没有找到链接"
         // 误粘了别的长文本时，每一行都是同一个错误，说一次就够
-        return Result(nodes, errors.distinct(), notices)
+        return Result(nodes, errors.distinct(), failed, notices)
     }
 
     /**

@@ -1,10 +1,11 @@
 package com.capsopasme.minereal.data
 
 import android.content.Context
-import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 
 /** 用户可调的运行参数。 */
 data class Settings(
@@ -42,6 +43,9 @@ data class Settings(
 ) {
     /** 有没有要代理的对象。没有时不建立 VPN。 */
     val hasTarget: Boolean get() = globalProxy || allowedApps.isNotEmpty()
+
+    /** 这个应用是否靠白名单进 VPN。全局模式按整段 UID 覆盖，不看名单。 */
+    fun isWhitelisted(packageName: String): Boolean = !globalProxy && packageName in allowedApps
 
     fun toJson(): JSONObject = JSONObject()
         .put("allowedApps", JSONArray(allowedApps.sorted()))
@@ -82,18 +86,19 @@ data class Profile(
 }
 
 /**
- * 全部配置存在一个 JSON 文件里。界面进程写、VPN 进程只在启动/重载时读，
- * 用 AtomicFile 保证跨进程读到的永远是完整文件。
+ * 全部配置存在一个 JSON 文件里。只有界面进程写，VPN 进程（服务、磁贴、遥控）只读。
+ *
+ * 先写临时文件并落盘，再改名替换：别的进程读到的永远是完整文件。
+ * 不用系统的 AtomicFile：它的 openRead() 会把正在写的临时文件当成残留删掉，随后改名失败也只记日志。
+ * VPN 进程恰好在那一刻读配置，这次保存就悄悄丢了，界面却以为成功（已复现）。
  */
 object Store {
     private const val TAG = "Store"
     private const val FILE = "profile.json"
     private val lock = Any()
 
-    private fun file(context: Context) = AtomicFile(File(context.filesDir, FILE))
-
     /** 读取结果：正常、文件损坏（附原始内容）、I/O 错误（可能是瞬时的）。 */
-    private sealed interface Read {
+    internal sealed interface Read {
         data class Ok(val profile: Profile) : Read
         class Corrupt(val raw: String) : Read
         object IoError : Read
@@ -104,15 +109,16 @@ object Store {
      * 损坏的文件原样留着，等下一次 [update] 另存备份后再替换。
      */
     fun load(context: Context): Profile = synchronized(lock) {
-        (read(context) as? Read.Ok)?.profile ?: Profile()
+        (read(File(context.filesDir, FILE)) as? Read.Ok)?.profile ?: Profile()
     }
 
-    private fun read(context: Context): Read {
+    /** 只读，不碰目录里的任何其他文件：写的一方可能正写到一半。 */
+    internal fun read(file: File): Read {
         val text = try {
-            file(context).readFully().decodeToString()
+            file.readText()
         } catch (ignored: java.io.FileNotFoundException) {
             return Read.Ok(Profile())
-        } catch (e: java.io.IOException) {
+        } catch (e: IOException) {
             android.util.Log.w(TAG, "read failed", e)
             return Read.IoError
         }
@@ -133,19 +139,22 @@ object Store {
         }
     }
 
-    fun save(context: Context, profile: Profile): Unit = synchronized(lock) {
+    /** 写不进去（存储满、改名失败）一律抛异常，由 [update] 告诉界面保存失败。 */
+    internal fun write(file: File, profile: Profile) {
         val o = JSONObject()
             .put("version", 1)
             .put("nodes", JSONArray().apply { profile.nodes.forEach { put(it.toJson()) } })
             .put("selected", profile.selectedId ?: "")
             .put("settings", profile.settings.toJson())
-        val f = file(context)
-        val out = f.startWrite()
+        val tmp = File(file.path + ".new")
         try {
-            out.write(o.toString(2).encodeToByteArray())
-            f.finishWrite(out)
+            FileOutputStream(tmp).use {
+                it.write(o.toString(2).encodeToByteArray())
+                it.fd.sync() // 先落盘再改名，否则突然断电可能留下一个空文件
+            }
+            if (!tmp.renameTo(file)) throw IOException("rename failed")
         } catch (e: Exception) {
-            f.failWrite(out)
+            tmp.delete()
             throw e
         }
     }
@@ -160,8 +169,9 @@ object Store {
      * 删除了节点时，损坏备份也一并删除：里面可能还有这个节点的明文凭据。
      */
     fun update(context: Context, transform: (Profile) -> Profile): Profile? = synchronized(lock) {
-        var r = read(context)
-        if (r is Read.IoError) r = read(context)
+        val file = File(context.filesDir, FILE)
+        var r = read(file)
+        if (r is Read.IoError) r = read(file)
         val current = when (r) {
             is Read.Ok -> r.profile
             is Read.Corrupt -> {
@@ -172,7 +182,7 @@ object Store {
         }
         val next = transform(current)
         try {
-            save(context, next)
+            write(file, next)
         } catch (e: Exception) {
             android.util.Log.w(TAG, "save failed", e)
             return null

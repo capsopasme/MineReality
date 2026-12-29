@@ -91,4 +91,15 @@ class VlessLinkTest {
         assertEquals(listOf("不是 vless:// 链接"), r.errors)
         assertEquals(listOf("没有找到链接"), VlessLink.parseAll(" \n").errors)
     }
+
+    /** 部分失败时输入框里只留失败的行：再导入一次不能把已经成功的重复添加。 */
+    @Test
+    fun retryingFailedLinesDoesNotDuplicate() {
+        val bad = link().replace("sid=01ab", "sid=01a")
+        val first = VlessLink.parseAll("${link()}\n$bad\n  https://example.com/sub ")
+        assertEquals(1, first.nodes.size)
+        assertEquals(listOf(bad, "https://example.com/sub"), first.failed)
+        assertTrue(VlessLink.parseAll(first.failed.joinToString("\n")).nodes.isEmpty())
+        assertTrue(VlessLink.parseAll(link()).failed.isEmpty())
+    }
 }
