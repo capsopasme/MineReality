@@ -15,8 +15,17 @@ import com.capsopasme.minereal.IVpnService
 import com.capsopasme.minereal.vpn.MineVpnService
 import com.capsopasme.minereal.vpn.VpnState
 
-/** 服务推给界面的状态。 */
-data class VpnSnapshot(val state: Int, val error: String?, val node: String, val connectedAt: Long)
+/**
+ * 界面显示的连接状态。
+ * @property inferred 不是服务报告的，而是"服务已经不在了"推断出来的未连接：不知道为什么停止。
+ */
+data class VpnSnapshot(val state: Int, val error: String?, val node: String, val connectedAt: Long, val inferred: Boolean = false) {
+    /**
+     * 收到 [next] 之后该显示什么。服务停止时会先报告原因、再被系统拆除，后者触发的几次推断都不带原因，
+     * 不能把刚显示的原因盖掉。原因保留到下一次连接，或离开主页。
+     */
+    fun then(next: VpnSnapshot): VpnSnapshot = if (next.inferred && state == VpnState.STOPPED) this else next
+}
 
 /**
  * 界面侧与 `:vpn` 进程的连接。
@@ -121,6 +130,8 @@ class VpnClient(
     /** @return 系统拒绝启动时返回错误信息（例如界面已不在前台时的前台服务限制）。 */
     fun start(): String? {
         lastStartAt = SystemClock.elapsedRealtime()
+        // 上一次失败留下的复查：新的服务进程还没起来时，它会把"连接中"误判成未连接
+        main.removeCallbacks(recheck)
         return try {
             context.startForegroundService(
                 Intent(context, MineVpnService::class.java).setAction(VpnState.ACTION_START),
@@ -163,6 +174,6 @@ class VpnClient(
     private companion object {
         const val TAG = "VpnClient"
         const val START_GRACE_MS = 3000L
-        val STOPPED = VpnSnapshot(VpnState.STOPPED, null, "", 0L)
+        val STOPPED = VpnSnapshot(VpnState.STOPPED, null, "", 0L, inferred = true)
     }
 }

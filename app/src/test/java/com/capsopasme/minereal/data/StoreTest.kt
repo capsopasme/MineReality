@@ -88,6 +88,23 @@ class StoreTest {
         assertFalse(s.copy(globalProxy = true).isWhitelisted("a"))
     }
 
+    /**
+     * 离开设置页时要不要重载。关掉断网保护又打开、规则还在：不用；
+     * 重新打开时规则不在（连接时还没授权 root）：设置没变也必须重载，否则开关开着却没有规则。
+     */
+    @Test
+    fun reloadAfterSettingsPage() {
+        val on = Settings(allowedApps = setOf("a"), killSwitch = true)
+        val unread = { throw AssertionError("不需要时不该去读标记文件") }
+        assertFalse(on.needsReload(on, false, unread))
+        assertFalse(on.needsReload(on, true) { true })
+        assertTrue(on.needsReload(on, true) { false })
+        assertTrue(on.needsReload(on.copy(killSwitch = false), false, unread))
+        val off = on.copy(killSwitch = false)
+        assertTrue(off.needsReload(on, false, unread))
+        assertFalse(off.needsReload(off, true, unread)) // 打开又关掉
+    }
+
     @Test
     fun deletesOnlyBackups() {
         val dir = tmp.root

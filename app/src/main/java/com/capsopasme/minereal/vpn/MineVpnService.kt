@@ -249,14 +249,18 @@ class MineVpnService : VpnService() {
                 stopInternal("没有选择要代理的应用，已断开")
                 return
             }
+            // 用户关掉了断网保护：先移除规则再重载。放在后面的话，一旦重载失败，
+            // 规则会按"意外退出"保留下来，白名单应用断网，而用户已经不要这个保护了
+            if (!profile.settings.killSwitch) liftKillSwitch()
             try {
                 server.startOrReloadService(buildConfig(node, profile.settings, fresh = false), overrides(profile.settings))
             } finally {
                 removeConfigSnapshot()
             }
             nodeName = node.name
-            // 白名单、局域网开关或断网保护开关可能变了
-            syncKillSwitch(profile.settings)
+            // 白名单、局域网开关或断网保护开关可能变了。关掉的情况上面已经处理，不再试第二次：
+            // su 没有响应时每次要等 10 秒，移除失败的规则断开时还会再试
+            if (profile.settings.killSwitch) syncKillSwitch(profile.settings)
             // 重建 tun 时系统可能换一个新的 VPN 网络，同样等它登记好
             if (!VpnNetworks.awaitOwnVpn(this)) Log.w(TAG, "VPN network not visible after reload")
             notification.update(connectedNotification())
