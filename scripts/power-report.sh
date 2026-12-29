@@ -1,20 +1,20 @@
 #!/system/bin/sh
-# MineReality 功耗测量脚本（需要 root，在 Termux 里 su 后运行）。
+# MineReal 功耗测量脚本（需要 root，在 Termux 里 su 后运行）。
 #
 #   sh power-report.sh start                 重置电量统计，开始一轮测量
 #   sh power-report.sh report [包名...]      输出本轮各应用的 CPU / 唤醒锁 / 基带 / 估算耗电
 #   sh power-report.sh doze                  强制进入深度休眠（Doze），用于测试休眠行为
 #   sh power-report.sh undoze                退出强制休眠
 #
-# 默认对比 MineReality 与 NekoBox。建议流程：
+# 默认对比 MineReal 与 NekoBox。建议流程：
 #   1. 充电线拔掉，start
 #   2. 锁屏放置 N 小时（或按固定流程使用）
 #   3. report，保存输出；换另一个 VPN 重复，对比两份报告
 #
-# 报告同时保存到 /sdcard/Download/minereality-power-<时间>.txt
+# 报告同时保存到 /sdcard/Download/minereal-power-<时间>.txt
 
-DEFAULT_PKGS="com.capsopasme.minereality moe.nb4a"
-STATE=/data/local/tmp/minereality-power
+DEFAULT_PKGS="com.capsopasme.minereal moe.nb4a"
+STATE=/data/local/tmp/minereal-power
 OUT_DIR=/sdcard/Download
 
 if [ "$(id -u)" != "0" ]; then
@@ -65,9 +65,9 @@ case "$1" in
     now=$(date +%s)
     start=$(cat "$STATE/start" 2>/dev/null || echo "$now")
     elapsed=$(( now - start ))
-    out="$OUT_DIR/minereality-power-$(date +%Y%m%d-%H%M%S).txt"
+    out="$OUT_DIR/minereal-power-$(date +%Y%m%d-%H%M%S).txt"
     {
-      echo "== MineReality 功耗报告 $(date '+%F %T') =="
+      echo "== MineReal 功耗报告 $(date '+%F %T') =="
       echo "测量时长：$(( elapsed / 3600 ))h$(( elapsed % 3600 / 60 ))m"
       echo "设备：$(getprop ro.product.model)  系统：$(getprop ro.mi.os.version.name) Android $(getprop ro.build.version.release)"
       echo "电量：$(dumpsys battery | grep -m1 level | awk '{print $2}')%"

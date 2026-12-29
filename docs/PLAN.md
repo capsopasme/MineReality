@@ -1,4 +1,4 @@
-# MineReality 设计规划
+# MineReal 设计规划
 
 目标：在小米 13（HyperOS 3 / Android 16，KernelSU Next）上，做一个**极低功耗 + 极致稳定**的 VLESS-Reality 客户端。
 
@@ -175,18 +175,20 @@ v0.5.1 修正：
 
 ## 11. 遥控入口（v0.7.0，Assistant 联动）
 
-`ControlReceiver`（`:vpn` 进程），受 signature 权限 `com.capsopasme.minereality.permission.CONTROL` 保护；root 发送不受限制，所以 Assistant 以 root 调用，两个应用无需同签名。
+`ControlReceiver`（`:vpn` 进程），受 signature 权限 `com.capsopasme.minereal.permission.CONTROL` 保护；root 发送不受限制，所以 Assistant 以 root 调用，两个应用无需同签名。
 
 ```sh
-am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
-  -a com.capsopasme.minereality.action.CONTROL --es cmd on|off|status -f 0x10000000
+am broadcast -n com.capsopasme.minereal/.vpn.ControlReceiver \
+  -a com.capsopasme.minereal.action.CONTROL --es cmd on|off|status -f 0x10000000
 # → Broadcast completed: result=<code>, data="{"state":"STARTED","node":"…","error":"","killSwitch":true}"
 ```
 
 - 只有 on / off / status，不做"切换"。on/off 等到真正连上/断开（最多 8 / 5 秒）才返回，结果就是真实状态。
 - 结果码：1 成功，2 没有节点，3 没有 VPN 授权，4 系统拒绝后台启动前台服务，5 失败（data.error 为原因），6 超时，7 未知命令。从 1 开始：旧版本没有接收者时 am 打印 result=0 且无 data。
-- 3 / 4 由调用方用 root 修复后重试一次：`appops set com.capsopasme.minereality ACTIVATE_VPN allow`（等同于用户在授权弹窗里点了确定）、`dumpsys deviceidle whitelist +com.capsopasme.minereality`（等同于"忽略电池优化"）。
+- 3 / 4 由调用方用 root 修复后重试一次：`appops set com.capsopasme.minereal ACTIVATE_VPN allow`（等同于用户在授权弹窗里点了确定）、`dumpsys deviceidle whitelist +com.capsopasme.minereal`（等同于"忽略电池优化"）。
 - off 同时解除断网保护（包括 VPN 意外退出后残留的规则）；data.killSwitch 为规则当前是否生效。
+- data.node 与 data.error 都已脱敏：没有备注的节点名是「地址:端口」，返回时地址会变成 `<server>`。
+- 包名在 v0.10.0 改过（见 §18），调用方要用上面的新名字。
 
 ## 12. 暴露面加固（v0.8.0）
 
@@ -376,7 +378,16 @@ am broadcast -n com.capsopasme.minereality/.vpn.ControlReceiver \
 - **管的是国内 IP，不是国内网站**：域名经节点由 1.1.1.1 解析，在境外有服务器的国内网站（百度首页、淘宝、B 站等）会拿到香港或海外的 IP，两种设置下都照常走节点。那不属于回国流量，所以不处理；代价是「拦截」时有的网站能打开、有的显示不全，「直连」时也不是全部直连。
 - App 只管这台手机。要覆盖用同一节点的其他设备，需要在服务端也拒绝国内 IP。
 
-## 18. 内核 1.14.12 与第四份外部审查（v0.10.0）
+## 18. 改名、内核 1.14.12 与第四份外部审查（v0.10.0）
+
+### 改名为 MineReal
+
+应用名、包名（`com.capsopasme.minereal`）、权限与广播动作、主题、脚本和 CI 产物名全部改掉，签名密钥不变。对系统来说这是另一个应用，**不能覆盖安装**，这是有意的。从 v0.9.x 换过来：
+
+1. 先在旧版里**手动断开**（同时解除断网保护），再卸载。直接卸载的话，旧规则会一直拦着白名单应用，直到重启，或者新版开着断网保护连上一次（两版用同名的 iptables 链，会整体替换）。两版不要同时留着用。
+2. 重新导入节点、勾选应用、检查设置：旧版的数据读不到，也没有导出功能，手边要有原来的 `vless://` 链接。
+3. 按包名给的授权都要重来：VPN 与通知权限、KernelSU root、忽略电池优化、自启动、省电策略「无限制」、始终开启的 VPN、控制中心磁贴。
+4. Assistant 按包名找本应用，要同步改成新包名，改之前语音开关 VPN 会提示没有安装。其他按包名放行的地方（例如自己的模块）同理。
 
 ### 1.14.10 → 1.14.12
 

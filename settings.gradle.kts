@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "MineReality"
+rootProject.name = "MineReal"
 include(":app")
